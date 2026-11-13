@@ -44,30 +44,37 @@ the `steps/*` hook payloads). Standard library only.
 - **Backend-neutral.** The package carries the wire and the mapping only. Policy,
   identity verification, and consent arrive through the `Decider` you implement;
   any policy engine can sit behind it.
-- **Envelope signatures.** HMAC-SHA256 (the ACS-Core baseline) plus the two
-  classical ACS-Crypto algorithms the schema enumerates, ECDSA-P256 and
-  RSA-PSS-SHA256, all over the RFC 8785 (JCS) canonicalization of the envelope
-  with the signature removed, verified against the raw bytes as received. A
-  present-but-invalid signature is refused even when signatures are optional;
-  `RequireSignature` refuses unsigned envelopes; a signature naming a PQC
-  algorithm is refused with an error that names it, never skipped. One
-  deliberate subset: canonicalization refuses non-integer JSON numbers rather
-  than risking an incorrect ES6 float serialization, which would be a silent
-  signature bypass. `SignRequest` (HMAC) and `SignRequestWith` (asymmetric)
-  are the client half. The schema fixes the algorithm names but not the
-  signature byte encodings; this implementation uses the conventional ones
-  (ASN.1 DER for ECDSA, PSS salt length = hash length) and says so, pending
-  the specification prose.
+- **Envelope signatures: 8 of the schema's 10 algorithms.** HMAC-SHA256 (the
+  ACS-Core baseline), the classical ACS-Crypto pair (ECDSA-P256,
+  RSA-PSS-SHA256), the three ML-DSA parameter sets (ML-DSA-44/65/87 via Go
+  1.27's `crypto/mldsa`, FIPS 204), and both hybrids (ML-DSA-65+ECDSA-P256,
+  ML-DSA-65+RSA-PSS-SHA256, in the schema's length-prefixed composite
+  encoding, both halves required to verify) - all over the RFC 8785 (JCS)
+  canonicalization of the envelope with the signature removed, verified
+  against the raw bytes as received. A present-but-invalid signature is
+  refused even when signatures are optional; `RequireSignature` refuses
+  unsigned envelopes; a signature naming an SLH-DSA algorithm is refused with
+  an error that names it, never skipped. One deliberate subset:
+  canonicalization refuses non-integer JSON numbers rather than risking an
+  incorrect ES6 float serialization, which would be a silent signature bypass.
+  `SignRequest` (HMAC), `SignRequestWith` (single asymmetric key), and
+  `SignRequestHybrid` (ML-DSA-65 + classical) are the client half. The schema
+  fixes the algorithm names, value encoding, and hybrid composite but not the
+  single-signature byte encodings; this implementation uses the conventional
+  ones (ASN.1 DER for ECDSA, PSS salt length = hash length, pure ML-DSA with
+  an empty context over the signing input) and says so, pending the
+  specification prose.
 
 ## What it does not do yet
 
 Honesty about coverage, in the spirit of the ACS reference implementation's own
 gap list: `protocols/MCP` and the A2A hooks (no published ACS payload schema in
-v0.1.0 to build against - deliberately not guessed at), the post-quantum and
-hybrid signature algorithms (ML-DSA, SLH-DSA and the hybrids: the Go standard
-library has no PQC signatures yet, and this module stays stdlib-only), and the
-Trace / Inspect / Provenance profiles are not implemented. The handshake
-advertises only what is real.
+v0.1.0 to build against - deliberately not guessed at), the two SLH-DSA
+signature algorithms (the Go standard library has no FIPS 205 implementation
+yet, and this module stays stdlib-only), and the Trace / Inspect / Provenance
+profiles are not implemented. The handshake advertises only what is real.
+
+Requires Go 1.27 (for `crypto/mldsa`). Still standard library only.
 
 ## Use
 

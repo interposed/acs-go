@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
@@ -35,7 +36,7 @@ func loadPublicKey(pemBytes []byte) (crypto.PublicKey, error) {
 		return nil, fmt.Errorf("parse public key: %w", err)
 	}
 	switch pub.(type) {
-	case *ecdsa.PublicKey, *rsa.PublicKey:
+	case *ecdsa.PublicKey, *rsa.PublicKey, *mldsa.PublicKey:
 		return pub, nil
 	}
 	return nil, fmt.Errorf("no ACS signature algorithm for a %T public key", pub)
@@ -101,7 +102,7 @@ func main() {
 	hmacKeyID := fs.String("hmac-key-id", "", "key_id for envelope HMAC verification (with --hmac-secret-file)")
 	hmacSecretFile := fs.String("hmac-secret-file", "", "file holding the shared secret for envelope HMAC verification")
 	sigKeyID := fs.String("sig-pubkey-id", "", "key_id for asymmetric envelope verification (with --sig-pubkey-file)")
-	sigPubFile := fs.String("sig-pubkey-file", "", "PEM PKIX public key (P-256 ECDSA or RSA) for envelope verification")
+	sigPubFile := fs.String("sig-pubkey-file", "", "PEM PKIX public key (P-256 ECDSA, RSA, or ML-DSA) for envelope verification")
 	requireSignature := fs.Bool("require-signature", false, "refuse any envelope without a valid signature")
 	_ = fs.Parse(os.Args[1:])
 

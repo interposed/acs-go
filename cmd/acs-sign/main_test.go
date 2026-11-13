@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
@@ -72,5 +73,29 @@ func TestLoadSignerRefusesUnusableKeys(t *testing.T) {
 	}
 	if _, err := loadSigner([]byte("not pem")); err == nil {
 		t.Fatal("non-PEM input was accepted")
+	}
+}
+
+func TestKeyPEMSignsMLDSA(t *testing.T) {
+	pq, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(pq)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	signer, err := loadSigner(pemBytes)
+	if err != nil {
+		t.Fatalf("loadSigner: %v", err)
+	}
+	var out bytes.Buffer
+	if err := run(strings.NewReader(envelope), &out, "pq-1", nil, signer); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	signed := bytes.TrimRight(out.Bytes(), "\n")
+	if err := acs.VerifyEnvelope(signed, nil, acs.VerificationKeys{"pq-1": pq.PublicKey()}); err != nil {
+		t.Fatalf("signed envelope does not verify: %v", err)
 	}
 }

@@ -9,6 +9,7 @@ package main
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
@@ -56,6 +57,8 @@ func loadSigner(pemBytes []byte) (crypto.Signer, error) {
 			return t, nil
 		case *rsa.PrivateKey:
 			return t, nil
+		case *mldsa.PrivateKey:
+			return t, nil
 		default:
 			return nil, fmt.Errorf("no ACS signature algorithm for a %T key", k)
 		}
@@ -73,7 +76,7 @@ func main() {
 	fs := flag.NewFlagSet("acs-sign", flag.ExitOnError)
 	keyID := fs.String("key-id", "", "key_id to record in the signature")
 	secretFile := fs.String("secret-file", "", "file holding the shared HMAC secret (HMAC-SHA256 baseline)")
-	keyPEM := fs.String("key-pem", "", "file holding a PEM private key (P-256 ECDSA or RSA; ACS-Crypto classical)")
+	keyPEM := fs.String("key-pem", "", "file holding a PEM private key (P-256 ECDSA, RSA, or ML-DSA; ACS-Crypto)")
 	_ = fs.Parse(os.Args[1:])
 
 	if *keyID == "" || (*secretFile == "") == (*keyPEM == "") {

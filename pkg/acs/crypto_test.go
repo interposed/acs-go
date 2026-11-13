@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -76,24 +78,9 @@ func TestNonP256CurveIsRefusedAtSigning(t *testing.T) {
 	}
 }
 
-func TestPQCAlgorithmNamesAreRefusedExplicitly(t *testing.T) {
-	// A signature naming a schema algorithm we cannot verify must fail closed
-	// with an error that names the algorithm, never be skipped.
-	req := signableRequest()
-	req.Params.Signature = &Signature{
-		Algorithm: "ML-DSA-65",
-		Value:     base64.StdEncoding.EncodeToString([]byte("x")),
-		KeyID:     "pq-1",
-	}
-	body, _ := json.Marshal(req)
-	err := VerifyEnvelope(body, nil, VerificationKeys{})
-	if err == nil {
-		t.Fatal("ML-DSA-65 signature was not refused")
-	}
-	if !bytes.Contains([]byte(err.Error()), []byte("ML-DSA-65")) {
-		t.Fatalf("refusal does not name the algorithm: %v", err)
-	}
-}
+// (ML-DSA-65 was refused-by-name until Go 1.27's crypto/mldsa; its round-trip
+// tests live below, and TestSLHDSANamesAreStillRefusedExplicitly pins the
+// refusal behavior for the algorithms that remain unimplemented.)
 
 func TestKeyTypeMismatchIsRefused(t *testing.T) {
 	// An ECDSA-P256 signature whose key_id resolves to an RSA key must not
@@ -117,5 +104,143 @@ func TestHMACStillVerifiesThroughVerifyEnvelope(t *testing.T) {
 	}
 	if err := VerifyEnvelope(body, HMACKeys{"mac-1": []byte("wrong")}, nil); err == nil {
 		t.Fatal("wrong HMAC secret verified")
+	}
+}
+
+func TestMLDSASignedEnvelopeRoundTripsAllParameterSets(t *testing.T) {
+	for _, params := range []mldsa.Parameters{mldsa.MLDSA44(), mldsa.MLDSA65(), mldsa.MLDSA87()} {
+		key, err := mldsa.GenerateKey(params)
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		body, err := SignRequestWith(signableRequest(), "pq-1", key)
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		var req Request
+		_ = json.Unmarshal(body, &req)
+		want, _ := mldsaAlgName(params)
+		if req.Params.Signature.Algorithm != want {
+			t.Fatalf("algorithm %q, want %q", req.Params.Signature.Algorithm, want)
+		}
+		pub := VerificationKeys{"pq-1": key.PublicKey()}
+		if err := VerifyEnvelope(body, nil, pub); err != nil {
+			t.Fatalf("%s verify: %v", want, err)
+		}
+		tampered := bytes.Replace(body, []byte(`"ls"`), []byte(`"rm -rf /"`), 1)
+		if err := VerifyEnvelope(tampered, nil, pub); err == nil {
+			t.Fatalf("%s: tampered envelope verified", want)
+		}
+	}
+}
+
+func TestMLDSAWrongKeyAndWrongParameterSetAreRejected(t *testing.T) {
+	key, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	body, _ := SignRequestWith(signableRequest(), "pq-1", key)
+	other, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err := VerifyEnvelope(body, nil, VerificationKeys{"pq-1": other.PublicKey()}); err == nil {
+		t.Fatal("a different ML-DSA key verified the signature")
+	}
+	// A key of another parameter set must be refused by name, not tried: the
+	// key_id's key must match what the algorithm string promises.
+	k87, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	err := VerifyEnvelope(body, nil, VerificationKeys{"pq-1": k87.PublicKey()})
+	if err == nil || !strings.Contains(err.Error(), "parameter set") {
+		t.Fatalf("parameter-set mismatch not refused by name: %v", err)
+	}
+}
+
+func TestHybridSignedEnvelopeRoundTrips(t *testing.T) {
+	pqc, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	body, err := SignRequestHybrid(signableRequest(), "hy-1", pqc, ec)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	var req Request
+	_ = json.Unmarshal(body, &req)
+	if req.Params.Signature.Algorithm != AlgorithmHybridECDSA {
+		t.Fatalf("algorithm %q, want %q", req.Params.Signature.Algorithm, AlgorithmHybridECDSA)
+	}
+	keys := VerificationKeys{"hy-1": HybridKey{MLDSA: pqc.PublicKey(), Classical: &ec.PublicKey}}
+	if err := VerifyEnvelope(body, nil, keys); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	tampered := bytes.Replace(body, []byte(`"ls"`), []byte(`"rm -rf /"`), 1)
+	if err := VerifyEnvelope(tampered, nil, keys); err == nil {
+		t.Fatal("tampered hybrid envelope verified")
+	}
+}
+
+func TestHybridRejectsWhenEitherHalfFails(t *testing.T) {
+	pqc, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	body, _ := SignRequestHybrid(signableRequest(), "hy-1", pqc, ec)
+
+	otherPQC, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err := VerifyEnvelope(body, nil, VerificationKeys{"hy-1": HybridKey{
+		MLDSA: otherPQC.PublicKey(), Classical: &ec.PublicKey}}); err == nil {
+		t.Fatal("hybrid verified with the wrong ML-DSA key")
+	}
+	otherEC, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err := VerifyEnvelope(body, nil, VerificationKeys{"hy-1": HybridKey{
+		MLDSA: pqc.PublicKey(), Classical: &otherEC.PublicKey}}); err == nil {
+		t.Fatal("hybrid verified with the wrong classical key")
+	}
+}
+
+func TestHybridRSAVariantRoundTrips(t *testing.T) {
+	pqc, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	body, err := SignRequestHybrid(signableRequest(), "hy-2", pqc, rsaKey)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	var req Request
+	_ = json.Unmarshal(body, &req)
+	if req.Params.Signature.Algorithm != AlgorithmHybridRSA {
+		t.Fatalf("algorithm %q, want %q", req.Params.Signature.Algorithm, AlgorithmHybridRSA)
+	}
+	keys := VerificationKeys{"hy-2": HybridKey{MLDSA: pqc.PublicKey(), Classical: &rsaKey.PublicKey}}
+	if err := VerifyEnvelope(body, nil, keys); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+}
+
+func TestHybridCompositeTrailingBytesRefused(t *testing.T) {
+	pqc, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	body, _ := SignRequestHybrid(signableRequest(), "hy-1", pqc, ec)
+	var req Request
+	_ = json.Unmarshal(body, &req)
+	raw, _ := base64.StdEncoding.DecodeString(req.Params.Signature.Value)
+	req.Params.Signature.Value = base64.StdEncoding.EncodeToString(append(raw, 0x00))
+	rebodied, _ := json.Marshal(&req)
+	err := VerifyEnvelope(rebodied, nil, VerificationKeys{"hy-1": HybridKey{
+		MLDSA: pqc.PublicKey(), Classical: &ec.PublicKey}})
+	if err == nil || !strings.Contains(err.Error(), "trailing") {
+		t.Fatalf("trailing composite bytes not refused: %v", err)
+	}
+}
+
+func TestHybridSigningRequiresMLDSA65(t *testing.T) {
+	k44, _ := mldsa.GenerateKey(mldsa.MLDSA44())
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if _, err := SignRequestHybrid(signableRequest(), "hy-1", k44, ec); err == nil {
+		t.Fatal("a 44 key signed the 65 hybrid")
+	}
+}
+
+func TestSLHDSANamesAreStillRefusedExplicitly(t *testing.T) {
+	req := signableRequest()
+	req.Params.Signature = &Signature{
+		Algorithm: "SLH-DSA-128s",
+		Value:     base64.StdEncoding.EncodeToString([]byte("x")),
+		KeyID:     "slh-1",
+	}
+	body, _ := json.Marshal(req)
+	err := VerifyEnvelope(body, nil, VerificationKeys{})
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("SLH-DSA-128s")) {
+		t.Fatalf("SLH-DSA not refused by name: %v", err)
 	}
 }
