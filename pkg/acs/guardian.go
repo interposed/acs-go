@@ -1,0 +1,292 @@
+package acs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+)
+
+// maxEnvelopeBytes caps one request envelope. Tool arguments ride in it, so it
+// is generous, but it is a bound: an unbounded read is a trivial resource DoS.
+const maxEnvelopeBytes = 1 << 20
+
+// Verdict is a Decider's answer: the ACS disposition plus its explanation. The
+// schema requires a reasoning string on any decision other than allow, so a
+// Decider that denies, asks, or defers must say why.
+type Verdict struct {
+	Decision    Decision
+	Reasoning   string
+	ReasonCodes []string
+	PolicyRefs  []PolicyRef
+}
+
+// Decider renders a verdict for a decoded hook. It is the seam between the ACS
+// wire and whatever decides: a host implements it over its own policy engine,
+// identity verification, and consent mechanism, and this package never needs to
+// know which. A test supplies a fake.
+//
+// Returning an error means the backend could not reach a verdict. The guardian
+// treats that as a fail-closed deny on the enforcement gate, the opposite of the
+// reference implementation's fail-open default.
+type Decider interface {
+	// DecideToolCall renders the verdict for one steps/toolCallRequest. env is
+	// the full request envelope (metadata, signature, timestamps) so the backend
+	// can verify identity; tc is the already-decoded payload.
+	DecideToolCall(ctx context.Context, env *Request, tc ToolCallRequest) (Verdict, error)
+}
+
+// HookDecider is the optional extension a Decider implements to receive the
+// rest of the Instrument hook catalog (toolCallResult, agentTrigger,
+// userMessage, agentResponse, the memory and knowledge hooks). The payload has
+// already been decoded and schema-validated when this is called; the backend
+// re-decodes it with env.Hook() or the typed accessors. A backend that does not
+// implement this still gets an honest wire: the guardian answers those hooks
+// with an explicit "observed, not gated" allow, never a method-not-found.
+//
+// Returning an error means no verdict could be reached and is answered with a
+// fail-closed deny, exactly as on the tool-call gate.
+type HookDecider interface {
+	DecideHook(ctx context.Context, env *Request) (Verdict, error)
+}
+
+// Guardian serves the ACS wire over HTTP (JSON-RPC 2.0). It is fail-closed on the
+// enforcement gate (steps/toolCallRequest) and honest about the rest: a method it
+// does not implement returns a JSON-RPC "method not found" rather than a silent
+// allow, so a fail-closed host shim denies on it.
+type Guardian struct {
+	Decider        Decider
+	Profiles       []string // conformance profiles claimed at handshake
+	IdentityScheme string   // identity scheme advertised at handshake
+
+	// HMACKeys are the shared secrets for envelope signature verification
+	// (ACS-Core HMAC-SHA256 baseline), keyed by the signature's key_id. When
+	// set, a present signature is always verified and an invalid one is
+	// refused even if RequireSignature is false: a bad signature is worse
+	// than none.
+	HMACKeys HMACKeys
+	// RequireSignature refuses any envelope without a valid signature. With
+	// no HMACKeys configured this refuses everything, which is the correct
+	// fail-closed reading of that misconfiguration.
+	RequireSignature bool
+}
+
+// New builds a Guardian that claims ACS-Core and advertises aauth as its identity
+// scheme. Add profiles (Trace, Inspect, ...) as they are built.
+func New(d Decider) *Guardian {
+	return &Guardian{Decider: d, Profiles: []string{"ACS-Core"}, IdentityScheme: "aauth"}
+}
+
+// JSON-RPC 2.0 error codes used here.
+const (
+	codeParseError     = -32700
+	codeInvalidRequest = -32600
+	codeMethodNotFound = -32601
+)
+
+// ctxKey keys values this package stores on the request context.
+type ctxKey int
+
+const credentialKey ctxKey = iota
+
+// Credential returns the transport credential the guardian received with the
+// request (the HTTP Authorization header value, e.g. "Bearer <token>"), or ""
+// when none was presented. A Decider uses it to verify the caller's identity
+// under whatever scheme the deployment declared at handshake; this package never
+// interprets it.
+func Credential(ctx context.Context) string {
+	v, _ := ctx.Value(credentialKey).(string)
+	return v
+}
+
+// WithCredential returns a context carrying a transport credential, as ServeHTTP
+// does for the Authorization header. Exported so tests and non-HTTP transports
+// can supply one.
+func WithCredential(ctx context.Context, cred string) context.Context {
+	return context.WithValue(ctx, credentialKey, cred)
+}
+
+var nullID = json.RawMessage("null")
+
+// ServeHTTP handles one ACS request. Mount it at the guardian path (the reference
+// uses /acs). Only POST is accepted.
+func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, nullID, codeInvalidRequest, "ACS guardian accepts POST only")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxEnvelopeBytes+1))
+	if err != nil {
+		writeError(w, nullID, codeParseError, "read error: "+err.Error())
+		return
+	}
+	if len(raw) > maxEnvelopeBytes {
+		writeError(w, nullID, codeInvalidRequest, "envelope exceeds size limit")
+		return
+	}
+	var req Request
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeError(w, nullID, codeParseError, "parse error: "+err.Error())
+		return
+	}
+	if req.JSONRPC != "2.0" {
+		writeError(w, req.ID, codeInvalidRequest, "jsonrpc must be \"2.0\"")
+		return
+	}
+
+	// Envelope authentication (ACS-Core baseline). Verified against the raw
+	// bytes as received, never a re-marshaled struct.
+	if g.HMACKeys != nil || g.RequireSignature {
+		verr := VerifyEnvelopeHMAC(raw, g.HMACKeys)
+		switch {
+		case verr == nil:
+			// verified
+		case errors.Is(verr, ErrNoSignature) && !g.RequireSignature:
+			// unauthenticated envelope admitted; identity stays unverified
+		default:
+			if req.Method == MethodToolCallRequest {
+				writeResult(w, req.ID, denyResult(req.Params.RequestID,
+					"envelope signature rejected (fail-closed): "+verr.Error(), []string{"signature_invalid"}))
+			} else {
+				writeError(w, req.ID, codeInvalidRequest, "envelope signature rejected: "+verr.Error())
+			}
+			return
+		}
+	}
+
+	ctx := WithCredential(r.Context(), r.Header.Get("Authorization"))
+
+	switch req.Method {
+	case MethodToolCallRequest:
+		g.handleToolCall(w, ctx, &req)
+	case MethodToolCallResult, MethodAgentTrigger, MethodUserMessage, MethodAgentResponse,
+		MethodMemoryContextRetrieval, MethodKnowledgeRetrieval, MethodMemoryStore:
+		g.handleHook(w, ctx, &req)
+	case MethodSystemPing:
+		writeResult(w, req.ID, allowResult(req.Params.RequestID, "pong"))
+	case MethodHandshakeHello:
+		writeHello(w, req.ID, &ServerHello{
+			NegotiatedVersion: Version,
+			ACSVersion:        Version,
+			Profiles:          g.Profiles,
+			Identity:          g.IdentityScheme,
+		})
+	default:
+		// Honest about coverage: a hook we do not evaluate is not silently
+		// allowed. The host shim is fail-closed, so it denies on this.
+		writeError(w, req.ID, codeMethodNotFound, "method not implemented by this guardian: "+req.Method)
+	}
+}
+
+// handleToolCall is the enforcement gate. Any failure to reach a verdict is a
+// fail-closed deny.
+func (g *Guardian) handleToolCall(w http.ResponseWriter, ctx context.Context, req *Request) {
+	tc, err := req.ToolCall()
+	if err != nil {
+		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+			"malformed toolCallRequest payload; fail-closed deny", []string{"acs_payload_invalid"}))
+		return
+	}
+	if g.Decider == nil {
+		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+			"guardian has no decider configured; fail-closed deny", []string{"guardian_misconfigured"}))
+		return
+	}
+	v, err := g.Decider.DecideToolCall(ctx, req, tc)
+	if err != nil {
+		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
+		return
+	}
+	res := &Result{
+		Type:             "final",
+		ACSVersion:       Version,
+		RequestID:        req.Params.RequestID,
+		Decision:         v.Decision,
+		Reasoning:        v.Reasoning,
+		ReasonCodes:      v.ReasonCodes,
+		PolicyReferences: v.PolicyRefs,
+	}
+	// The schema requires a reasoning string on any decision other than allow.
+	if res.Decision != DecisionAllow && res.Reasoning == "" {
+		res.Reasoning = "denied by policy"
+	}
+	writeResult(w, req.ID, res)
+}
+
+// handleHook routes one observational hook. The payload is schema-validated
+// first (malformed is a fail-closed deny, never a silent pass), then the
+// verdict comes from the backend's HookDecider when it has one, and otherwise
+// is an explicit observed-not-gated allow: honest coverage either way.
+func (g *Guardian) handleHook(w http.ResponseWriter, ctx context.Context, req *Request) {
+	if _, err := req.Hook(); err != nil {
+		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+			"malformed "+req.Method+" payload; fail-closed deny", []string{"acs_payload_invalid"}))
+		return
+	}
+	hd, ok := g.Decider.(HookDecider)
+	if !ok {
+		writeResult(w, req.ID, allowResult(req.Params.RequestID, req.Method+" observed; this guardian does not gate it"))
+		return
+	}
+	v, err := hd.DecideHook(ctx, req)
+	if err != nil {
+		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
+		return
+	}
+	res := &Result{
+		Type:             "final",
+		ACSVersion:       Version,
+		RequestID:        req.Params.RequestID,
+		Decision:         v.Decision,
+		Reasoning:        v.Reasoning,
+		ReasonCodes:      v.ReasonCodes,
+		PolicyReferences: v.PolicyRefs,
+	}
+	if res.Decision != DecisionAllow && res.Reasoning == "" {
+		res.Reasoning = "denied by policy"
+	}
+	writeResult(w, req.ID, res)
+}
+
+func allowResult(reqID, reason string) *Result {
+	return &Result{Type: "final", ACSVersion: Version, RequestID: reqID, Decision: DecisionAllow, Reasoning: reason}
+}
+
+func denyResult(reqID, reason string, codes []string) *Result {
+	return &Result{Type: "final", ACSVersion: Version, RequestID: reqID, Decision: DecisionDeny, Reasoning: reason, ReasonCodes: codes}
+}
+
+func writeResult(w http.ResponseWriter, id json.RawMessage, res *Result) {
+	writeJSON(w, &Response{JSONRPC: "2.0", ID: idOrNull(id), Result: res})
+}
+
+func writeHello(w http.ResponseWriter, id json.RawMessage, hello *ServerHello) {
+	// ServerHello rides the same result union; encode it via a thin envelope so
+	// the decision-less branch is emitted.
+	body, _ := json.Marshal(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  *ServerHello    `json:"result"`
+	}{JSONRPC: "2.0", ID: idOrNull(id), Result: hello})
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
+}
+
+func writeError(w http.ResponseWriter, id json.RawMessage, code int, msg string) {
+	writeJSON(w, &Response{JSONRPC: "2.0", ID: idOrNull(id), Error: &RPCError{Code: code, Message: msg}})
+}
+
+func writeJSON(w http.ResponseWriter, resp *Response) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func idOrNull(id json.RawMessage) json.RawMessage {
+	if len(id) == 0 {
+		return nullID
+	}
+	return id
+}
