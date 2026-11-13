@@ -7,7 +7,12 @@ package main
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"net/http"
@@ -17,6 +22,24 @@ import (
 
 	acs "github.com/interposed/acs-go/pkg/acs"
 )
+
+// loadPublicKey parses a PEM PKIX public key of a type the ACS algorithm enum
+// covers: *ecdsa.PublicKey (ECDSA-P256) or *rsa.PublicKey (RSA-PSS-SHA256).
+func loadPublicKey(pemBytes []byte) (crypto.PublicKey, error) {
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM block found")
+	}
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse public key: %w", err)
+	}
+	switch pub.(type) {
+	case *ecdsa.PublicKey, *rsa.PublicKey:
+		return pub, nil
+	}
+	return nil, fmt.Errorf("no ACS signature algorithm for a %T public key", pub)
+}
 
 // allowlistDecider allows a tool call only when it declares a capability on the
 // allowlist. An undeclared capability is denied, not inferred: a reference
@@ -77,6 +100,8 @@ func main() {
 	allow := fs.String("allow", "", "comma-separated capabilities to allow (everything else is denied)")
 	hmacKeyID := fs.String("hmac-key-id", "", "key_id for envelope HMAC verification (with --hmac-secret-file)")
 	hmacSecretFile := fs.String("hmac-secret-file", "", "file holding the shared secret for envelope HMAC verification")
+	sigKeyID := fs.String("sig-pubkey-id", "", "key_id for asymmetric envelope verification (with --sig-pubkey-file)")
+	sigPubFile := fs.String("sig-pubkey-file", "", "PEM PKIX public key (P-256 ECDSA or RSA) for envelope verification")
 	requireSignature := fs.Bool("require-signature", false, "refuse any envelope without a valid signature")
 	_ = fs.Parse(os.Args[1:])
 
@@ -102,9 +127,26 @@ func main() {
 		}
 		g.HMACKeys = acs.HMACKeys{*hmacKeyID: secret}
 	}
+	if (*sigKeyID == "") != (*sigPubFile == "") {
+		fmt.Fprintln(os.Stderr, "acs-guardian: --sig-pubkey-id and --sig-pubkey-file go together")
+		os.Exit(2)
+	}
+	if *sigKeyID != "" {
+		pemBytes, err := os.ReadFile(*sigPubFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "acs-guardian: read public key: %v\n", err)
+			os.Exit(2)
+		}
+		pub, err := loadPublicKey(pemBytes)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "acs-guardian: %v\n", err)
+			os.Exit(2)
+		}
+		g.PublicKeys = acs.VerificationKeys{*sigKeyID: pub}
+	}
 	if *requireSignature {
-		if g.HMACKeys == nil {
-			fmt.Fprintln(os.Stderr, "acs-guardian: --require-signature needs --hmac-key-id and --hmac-secret-file")
+		if g.HMACKeys == nil && g.PublicKeys == nil {
+			fmt.Fprintln(os.Stderr, "acs-guardian: --require-signature needs a verification key (--hmac-* or --sig-pubkey-*)")
 			os.Exit(2)
 		}
 		g.RequireSignature = true

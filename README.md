@@ -30,6 +30,13 @@ the `steps/*` hook payloads). Standard library only.
   otherwise they are answered with an explicit observed-not-gated allow, never
   a method-not-found. `handshake/hello` answers capability negotiation;
   `system/ping` answers liveness.
+- **All five dispositions.** `allow`, `deny`, and `ask` as before; a `modify`
+  verdict carries the schema's `modifications` object (a wholesale
+  `modified_content`, or structured `redactions` / `parameter_overrides`,
+  never both) and a `defer` verdict carries `defer_details` (reason,
+  resolution method, timeout, and the timeout decision, deny by default). A
+  verdict claiming `modify` or `defer` without a valid object is answered as a
+  fail-closed deny rather than put on the wire invalid.
 - **Fail-closed by default, and only.** A `Decider` error, a malformed payload,
   or a missing `Decider` is a `deny` on the enforcement gate. A method this
   guardian does not implement returns a JSON-RPC "method not found" rather than
@@ -37,23 +44,30 @@ the `steps/*` hook payloads). Standard library only.
 - **Backend-neutral.** The package carries the wire and the mapping only. Policy,
   identity verification, and consent arrive through the `Decider` you implement;
   any policy engine can sit behind it.
-- **Envelope signatures (ACS-Core baseline).** HMAC-SHA256 over the RFC 8785
-  (JCS) canonicalization of the envelope with the signature removed, verified
-  against the raw bytes as received. A present-but-invalid signature is refused
-  even when signatures are optional; `RequireSignature` refuses unsigned
-  envelopes. One deliberate subset: canonicalization refuses non-integer JSON
-  numbers rather than risking an incorrect ES6 float serialization, which would
-  be a silent signature bypass. `SignRequest` is the client half.
+- **Envelope signatures.** HMAC-SHA256 (the ACS-Core baseline) plus the two
+  classical ACS-Crypto algorithms the schema enumerates, ECDSA-P256 and
+  RSA-PSS-SHA256, all over the RFC 8785 (JCS) canonicalization of the envelope
+  with the signature removed, verified against the raw bytes as received. A
+  present-but-invalid signature is refused even when signatures are optional;
+  `RequireSignature` refuses unsigned envelopes; a signature naming a PQC
+  algorithm is refused with an error that names it, never skipped. One
+  deliberate subset: canonicalization refuses non-integer JSON numbers rather
+  than risking an incorrect ES6 float serialization, which would be a silent
+  signature bypass. `SignRequest` (HMAC) and `SignRequestWith` (asymmetric)
+  are the client half. The schema fixes the algorithm names but not the
+  signature byte encodings; this implementation uses the conventional ones
+  (ASN.1 DER for ECDSA, PSS salt length = hash length) and says so, pending
+  the specification prose.
 
 ## What it does not do yet
 
 Honesty about coverage, in the spirit of the ACS reference implementation's own
 gap list: `protocols/MCP` and the A2A hooks (no published ACS payload schema in
-v0.1.0 to build against - deliberately not guessed at), the `modify` and `defer` dispositions, the
-asymmetric and post-quantum signature algorithms (the ACS-Crypto profile:
-ECDSA, RSA-PSS, ML-DSA, SLH-DSA and hybrids), and the Trace / Inspect /
-Provenance profiles are not implemented. The handshake advertises only what is
-real.
+v0.1.0 to build against - deliberately not guessed at), the post-quantum and
+hybrid signature algorithms (ML-DSA, SLH-DSA and the hybrids: the Go standard
+library has no PQC signatures yet, and this module stays stdlib-only), and the
+Trace / Inspect / Provenance profiles are not implemented. The handshake
+advertises only what is real.
 
 ## Use
 

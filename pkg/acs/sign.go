@@ -41,44 +41,71 @@ type HMACKeys map[string][]byte
 // present, and a non-nil error for an unknown key_id, an algorithm other than
 // the HMAC baseline, a canonicalization refusal, or a mismatch.
 func VerifyEnvelopeHMAC(raw []byte, keys HMACKeys) error {
+	es, err := parseSignedEnvelope(raw)
+	if err != nil {
+		return err
+	}
+	if es.alg != AlgorithmHMACSHA256 {
+		return fmt.Errorf("acs: unsupported signature algorithm %q (HMAC baseline only)", es.alg)
+	}
+	return verifyHMAC(es, keys)
+}
+
+// envelopeSig is a parsed, canonicalized signed envelope: the signature's
+// fields plus the exact signing input (the JCS canonicalization of the raw
+// bytes as received, with the signature removed).
+type envelopeSig struct {
+	alg   string
+	keyID string
+	value []byte // decoded signature bytes
+	canon []byte // the signing input
+}
+
+// parseSignedEnvelope extracts and decodes the signature from a raw envelope
+// and computes the signing input. It returns ErrNoSignature when no signature
+// field is present.
+func parseSignedEnvelope(raw []byte) (*envelopeSig, error) {
 	var env map[string]any
 	if err := decodeStrict(raw, &env); err != nil {
-		return fmt.Errorf("acs: parse envelope: %w", err)
+		return nil, fmt.Errorf("acs: parse envelope: %w", err)
 	}
 	params, _ := env["params"].(map[string]any)
 	if params == nil {
-		return errors.New("acs: envelope has no params")
+		return nil, errors.New("acs: envelope has no params")
 	}
 	sigAny, ok := params["signature"]
 	if !ok {
-		return ErrNoSignature
+		return nil, ErrNoSignature
 	}
 	sig, _ := sigAny.(map[string]any)
 	if sig == nil {
-		return errors.New("acs: signature is not an object")
+		return nil, errors.New("acs: signature is not an object")
 	}
-	alg, _ := sig["algorithm"].(string)
+	es := &envelopeSig{}
+	es.alg, _ = sig["algorithm"].(string)
+	es.keyID, _ = sig["key_id"].(string)
 	val, _ := sig["value"].(string)
-	keyID, _ := sig["key_id"].(string)
-	if alg != AlgorithmHMACSHA256 {
-		return fmt.Errorf("acs: unsupported signature algorithm %q (HMAC baseline only)", alg)
-	}
-	secret, ok := keys[keyID]
-	if !ok {
-		return fmt.Errorf("acs: unknown signature key_id %q", keyID)
-	}
-	want, err := base64.StdEncoding.DecodeString(val)
+	var err error
+	es.value, err = base64.StdEncoding.DecodeString(val)
 	if err != nil {
-		return fmt.Errorf("acs: signature value is not base64: %w", err)
+		return nil, fmt.Errorf("acs: signature value is not base64: %w", err)
 	}
 	delete(params, "signature")
-	canon, err := canonicalize(env)
-	if err != nil {
-		return fmt.Errorf("acs: canonicalize: %w", err)
+	if es.canon, err = canonicalize(env); err != nil {
+		return nil, fmt.Errorf("acs: canonicalize: %w", err)
+	}
+	return es, nil
+}
+
+// verifyHMAC checks an HMAC-SHA256 signature in constant time.
+func verifyHMAC(es *envelopeSig, keys HMACKeys) error {
+	secret, ok := keys[es.keyID]
+	if !ok {
+		return fmt.Errorf("acs: unknown signature key_id %q", es.keyID)
 	}
 	mac := hmac.New(sha256.New, secret)
-	mac.Write(canon)
-	if !hmac.Equal(mac.Sum(nil), want) {
+	mac.Write(es.canon)
+	if !hmac.Equal(mac.Sum(nil), es.value) {
 		return errors.New("acs: envelope signature mismatch")
 	}
 	return nil
@@ -89,6 +116,23 @@ func VerifyEnvelopeHMAC(raw []byte, keys HMACKeys) error {
 // signed-over plus the signature field, so a receiver canonicalizing them with
 // the signature removed reproduces the signing input.
 func SignRequest(req *Request, keyID string, secret []byte) ([]byte, error) {
+	canon, err := signingInput(req)
+	if err != nil {
+		return nil, err
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(canon)
+	req.Params.Signature = &Signature{
+		Algorithm: AlgorithmHMACSHA256,
+		Value:     base64.StdEncoding.EncodeToString(mac.Sum(nil)),
+		KeyID:     keyID,
+	}
+	return json.Marshal(req)
+}
+
+// signingInput strips any signature from req and returns the JCS
+// canonicalization of its JSON form: the exact bytes a signature covers.
+func signingInput(req *Request) ([]byte, error) {
 	req.Params.Signature = nil
 	unsigned, err := json.Marshal(req)
 	if err != nil {
@@ -102,14 +146,7 @@ func SignRequest(req *Request, keyID string, secret []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("acs: canonicalize: %w", err)
 	}
-	mac := hmac.New(sha256.New, secret)
-	mac.Write(canon)
-	req.Params.Signature = &Signature{
-		Algorithm: AlgorithmHMACSHA256,
-		Value:     base64.StdEncoding.EncodeToString(mac.Sum(nil)),
-		KeyID:     keyID,
-	}
-	return json.Marshal(req)
+	return canon, nil
 }
 
 // decodeStrict decodes JSON preserving number text (json.Number), so integers
