@@ -16,7 +16,11 @@
 // they are built, not implied here.
 package acs
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+)
 
 // Version is the ACS specification version this guardian implements and echoes
 // in every result's acs_version. Kept in step with the schema set under
@@ -126,9 +130,10 @@ type OutputItem struct {
 	Value json.RawMessage `json:"value"`
 }
 
-// Decision is an ACS disposition. The core speaks allow/deny/ask today; modify
-// and defer are declared but not yet rendered (a would-be modify is substituted
-// with deny per the spec's SHOULD-support rule).
+// Decision is an ACS disposition. All five are rendered on the wire: modify
+// carries a Modifications object and defer carries DeferDetails, both required
+// by the response schema; a Verdict claiming either without the object is
+// answered with a fail-closed deny rather than an invalid result.
 type Decision string
 
 const (
@@ -150,15 +155,96 @@ type Response struct {
 }
 
 // Result is the AcsResult: the guardian's verdict on a hook. reasoning is
-// required by the schema on any decision other than allow.
+// required by the schema on any decision other than allow; modifications is
+// required with decision "modify" and defer_details with decision "defer".
 type Result struct {
-	Type             string      `json:"type"` // const "final" in v0.1
-	ACSVersion       string      `json:"acs_version"`
-	RequestID        string      `json:"request_id"`
-	Decision         Decision    `json:"decision"`
-	Reasoning        string      `json:"reasoning,omitempty"`
-	ReasonCodes      []string    `json:"reason_codes,omitempty"`
-	PolicyReferences []PolicyRef `json:"policy_references,omitempty"`
+	Type             string         `json:"type"` // const "final" in v0.1
+	ACSVersion       string         `json:"acs_version"`
+	RequestID        string         `json:"request_id"`
+	Decision         Decision       `json:"decision"`
+	Reasoning        string         `json:"reasoning,omitempty"`
+	ReasonCodes      []string       `json:"reason_codes,omitempty"`
+	PolicyReferences []PolicyRef    `json:"policy_references,omitempty"`
+	Modifications    *Modifications `json:"modifications,omitempty"`
+	DeferDetails     *DeferDetails  `json:"defer_details,omitempty"`
+}
+
+// Modifications is the modifications.json object carried by a modify decision.
+// The schema allows exactly one of two shapes: modified_content alone (a
+// wholesale payload replacement), or structured edits (redactions and/or
+// parameter_overrides) without modified_content.
+type Modifications struct {
+	ModifiedContent    string                     `json:"modified_content,omitempty"`
+	Redactions         []Redaction                `json:"redactions,omitempty"`
+	ParameterOverrides map[string]json.RawMessage `json:"parameter_overrides,omitempty"`
+}
+
+// Redaction replaces the value at a JSON-pointer path in the hook payload.
+// An empty Replacement means the schema default "[REDACTED]".
+type Redaction struct {
+	Path        string `json:"path"`
+	Replacement string `json:"replacement,omitempty"`
+}
+
+// Validate checks the schema's oneOf: exactly the wholesale shape or the
+// structured shape, never both and never neither, with every redaction naming
+// a path. A modify verdict failing this is answered as a fail-closed deny.
+func (m *Modifications) Validate() error {
+	if m == nil {
+		return errors.New("modify decision carries no modifications object")
+	}
+	wholesale := m.ModifiedContent != ""
+	structured := len(m.Redactions) > 0 || len(m.ParameterOverrides) > 0
+	switch {
+	case wholesale && structured:
+		return errors.New("modifications mixes modified_content with structured edits (schema oneOf)")
+	case !wholesale && !structured:
+		return errors.New("modifications is empty: neither modified_content nor structured edits")
+	}
+	for _, r := range m.Redactions {
+		if r.Path == "" {
+			return errors.New("redaction without a path")
+		}
+	}
+	return nil
+}
+
+// DeferDetails is the defer-details.json object carried by a defer decision:
+// why the guardian could not decide, how the deferral resolves, and what the
+// verdict becomes if it never does (deny unless stated otherwise).
+type DeferDetails struct {
+	Reason              string   `json:"reason"`                     // insufficient_context|conflicting_policies|low_confidence|pending_dependency
+	ResolutionMethod    string   `json:"resolution_method"`          // additional_context|human_approval|timeout
+	ResolutionTimeoutMS int      `json:"resolution_timeout_ms"`      // minimum 0
+	TimeoutDecision     Decision `json:"timeout_decision,omitempty"` // deny (default) or ask
+	RequiredContext     []string `json:"required_context,omitempty"`
+}
+
+var (
+	deferReasons = map[string]bool{"insufficient_context": true, "conflicting_policies": true,
+		"low_confidence": true, "pending_dependency": true}
+	deferMethods = map[string]bool{"additional_context": true, "human_approval": true, "timeout": true}
+)
+
+// Validate checks the schema's required fields and enums. A defer verdict
+// failing this is answered as a fail-closed deny.
+func (d *DeferDetails) Validate() error {
+	if d == nil {
+		return errors.New("defer decision carries no defer_details object")
+	}
+	if !deferReasons[d.Reason] {
+		return fmt.Errorf("defer reason %q is not in the schema enum", d.Reason)
+	}
+	if !deferMethods[d.ResolutionMethod] {
+		return fmt.Errorf("defer resolution_method %q is not in the schema enum", d.ResolutionMethod)
+	}
+	if d.ResolutionTimeoutMS < 0 {
+		return errors.New("defer resolution_timeout_ms is negative")
+	}
+	if d.TimeoutDecision != "" && d.TimeoutDecision != DecisionDeny && d.TimeoutDecision != DecisionAsk {
+		return fmt.Errorf("defer timeout_decision %q must be deny or ask", d.TimeoutDecision)
+	}
+	return nil
 }
 
 // PolicyRef names a policy or rule that fired.

@@ -20,6 +20,11 @@ type Verdict struct {
 	Reasoning   string
 	ReasonCodes []string
 	PolicyRefs  []PolicyRef
+	// Modifications is required when Decision is modify; DeferDetails when it
+	// is defer. A verdict claiming either decision without a valid object is
+	// answered as a fail-closed deny, never an invalid result on the wire.
+	Modifications *Modifications
+	DeferDetails  *DeferDetails
 }
 
 // Decider renders a verdict for a decoded hook. It is the seam between the ACS
@@ -66,8 +71,12 @@ type Guardian struct {
 	// refused even if RequireSignature is false: a bad signature is worse
 	// than none.
 	HMACKeys HMACKeys
+	// PublicKeys are the asymmetric verification keys (ACS-Crypto classical:
+	// ECDSA-P256, RSA-PSS-SHA256), keyed by the signature's key_id. The same
+	// present-is-verified rule applies.
+	PublicKeys VerificationKeys
 	// RequireSignature refuses any envelope without a valid signature. With
-	// no HMACKeys configured this refuses everything, which is the correct
+	// no keys configured this refuses everything, which is the correct
 	// fail-closed reading of that misconfiguration.
 	RequireSignature bool
 }
@@ -137,8 +146,8 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Envelope authentication (ACS-Core baseline). Verified against the raw
 	// bytes as received, never a re-marshaled struct.
-	if g.HMACKeys != nil || g.RequireSignature {
-		verr := VerifyEnvelopeHMAC(raw, g.HMACKeys)
+	if g.HMACKeys != nil || g.PublicKeys != nil || g.RequireSignature {
+		verr := VerifyEnvelope(raw, g.HMACKeys, g.PublicKeys)
 		switch {
 		case verr == nil:
 			// verified
@@ -199,20 +208,45 @@ func (g *Guardian) handleToolCall(w http.ResponseWriter, ctx context.Context, re
 			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
 		return
 	}
+	writeResult(w, req.ID, verdictResult(req.Params.RequestID, v))
+}
+
+// verdictResult renders a Decider's verdict as a schema-valid AcsResult. The
+// schema requires reasoning on any non-allow decision, modifications on
+// modify, and defer_details on defer; a verdict that cannot be rendered
+// validly becomes a fail-closed deny that says why.
+func verdictResult(reqID string, v Verdict) *Result {
+	switch v.Decision {
+	case DecisionModify:
+		if err := v.Modifications.Validate(); err != nil {
+			return denyResult(reqID, "modify verdict rejected ("+err.Error()+"); fail-closed deny",
+				[]string{"acs_result_invalid"})
+		}
+	case DecisionDefer:
+		if err := v.DeferDetails.Validate(); err != nil {
+			return denyResult(reqID, "defer verdict rejected ("+err.Error()+"); fail-closed deny",
+				[]string{"acs_result_invalid"})
+		}
+	}
 	res := &Result{
 		Type:             "final",
 		ACSVersion:       Version,
-		RequestID:        req.Params.RequestID,
+		RequestID:        reqID,
 		Decision:         v.Decision,
 		Reasoning:        v.Reasoning,
 		ReasonCodes:      v.ReasonCodes,
 		PolicyReferences: v.PolicyRefs,
 	}
-	// The schema requires a reasoning string on any decision other than allow.
+	if v.Decision == DecisionModify {
+		res.Modifications = v.Modifications
+	}
+	if v.Decision == DecisionDefer {
+		res.DeferDetails = v.DeferDetails
+	}
 	if res.Decision != DecisionAllow && res.Reasoning == "" {
 		res.Reasoning = "denied by policy"
 	}
-	writeResult(w, req.ID, res)
+	return res
 }
 
 // handleHook routes one observational hook. The payload is schema-validated
@@ -236,19 +270,7 @@ func (g *Guardian) handleHook(w http.ResponseWriter, ctx context.Context, req *R
 			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
 		return
 	}
-	res := &Result{
-		Type:             "final",
-		ACSVersion:       Version,
-		RequestID:        req.Params.RequestID,
-		Decision:         v.Decision,
-		Reasoning:        v.Reasoning,
-		ReasonCodes:      v.ReasonCodes,
-		PolicyReferences: v.PolicyRefs,
-	}
-	if res.Decision != DecisionAllow && res.Reasoning == "" {
-		res.Reasoning = "denied by policy"
-	}
-	writeResult(w, req.ID, res)
+	writeResult(w, req.ID, verdictResult(req.Params.RequestID, v))
 }
 
 func allowResult(reqID, reason string) *Result {
