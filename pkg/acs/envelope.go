@@ -269,6 +269,9 @@ type ServerHello struct {
 	ACSVersion        string   `json:"acs_version"`
 	Profiles          []string `json:"profiles"`
 	Identity          string   `json:"identity_scheme"`
+	// AgBOMSerializations names the serializations this guardian can render
+	// from a canonical AgBOM on request (inspect/format-mapping.json).
+	AgBOMSerializations []string `json:"agbom_serializations_supported,omitempty"`
 }
 
 // ToolCall decodes the request's payload as a steps/toolCallRequest. It returns
