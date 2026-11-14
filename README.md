@@ -64,6 +64,32 @@ the `steps/*` hook payloads). Standard library only.
   parallel policy arrays. `Guardian.Trace` streams the OCSF step + decision
   events as JSON lines for every decided step; a write failure never changes
   a verdict.
+- **The protocol extensions: MCP and A2A.** A wrapped MCP message rides
+  verbatim under `protocols/MCP/<method>` and an A2A message under its own
+  A2A method with a payload plus from/to agent cards, per the published
+  extension documents. The wrapped message's own method must match what the
+  outer envelope claims to wrap (a mismatch is a bypass attempt, denied).
+  Both are enforcement surfaces: they route to the optional
+  `ProtocolDecider`, and a guardian without one denies them fail-closed -
+  never a silent allow while traffic flows. One honesty note, recorded in
+  the source like the signature-encoding caveats: the extension documents
+  show request wrappings that do not follow the normative request envelope
+  and a `modifiedRequest` field the modifications schema does not define;
+  this implementation accepts the documented wrapping and answers with the
+  normative result envelope, pending reconciliation upstream.
+- **Inspect serializations.** `RenderCycloneDX`, `RenderSPDX`, and
+  `RenderSWID` derive CycloneDX 1.6 JSON, SPDX 3.0 JSON-LD, and SWID XML
+  from the canonical AgBOM per the published format mapping - the type
+  tables verbatim (a model is a `machine-learning-model` / `spdx:AIPackage`,
+  an agent_capability is a composition, a skill carries its whole-artifact
+  digest as a hash) - and the handshake advertises
+  `agbom_serializations_supported` for all three.
+- **The ACS-Provenance strict variants.** With `RequireProvenance`, the seven
+  content hooks demand that every data-bearing member carries its own valid
+  provenance (the `hooks/*.acs-provenance.json` variants); unlabeled data is
+  a fail-closed deny, because deciding on data the deployment promised to
+  label - and did not - is the laundering the profile exists to prevent.
+  Off, the base ACS-Core schemas apply.
 - **Fail-closed by default, and only.** A `Decider` error, a malformed payload,
   or a missing `Decider` is a `deny` on the enforcement gate. A method this
   guardian does not implement returns a JSON-RPC "method not found" rather than
@@ -95,12 +121,11 @@ the `steps/*` hook payloads). Standard library only.
 ## What it does not do yet
 
 Honesty about coverage, in the spirit of the ACS reference implementation's own
-gap list: `protocols/MCP` and the A2A hooks (no published ACS payload schema in
-v0.1.0 to build against - deliberately not guessed at), the two SLH-DSA
-signature algorithms (the Go standard library has no FIPS 205 implementation
-yet, and this module stays stdlib-only), the Inspect serializations
-(CycloneDX / SPDX / SWID rendering of the canonical AgBOM), and the
-ACS-Provenance payload variants. The handshake advertises only what is real.
+gap list: the two SLH-DSA signature algorithms (the Go standard library has no
+FIPS 205 implementation yet, and this module stays stdlib-only, verified
+against Go 1.27), and the protocol wrappings await upstream reconciliation
+with the normative envelopes (see the note above). The handshake advertises
+only what is real.
 
 Requires Go 1.27 (for `crypto/mldsa`). Still standard library only.
 
