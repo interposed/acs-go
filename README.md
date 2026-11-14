@@ -37,6 +37,26 @@ the `steps/*` hook payloads). Standard library only.
   resolution method, timeout, and the timeout decision, deny by default). A
   verdict claiming `modify` or `defer` without a valid object is answered as a
   fail-closed deny rather than put on the wire invalid.
+- **The AgBOM hooks (Inspect pillar wire).** `agbom/snapshot` and
+  `agbom/changed` are served with full schema validation - the document, every
+  component against the per-type required-field table, the diff's oneOf, and
+  the RECOMMENDED `agbom_hash` verified over the received bytes (SHA-256 of
+  the JCS canonicalization with the hash field removed, the same canonicalizer
+  the envelope signatures use). A malformed inventory is a fail-closed deny; a
+  valid one routes to your backend when it implements `InventoryDecider` (a
+  guardian MAY refuse a banned component graph or a mid-session hot-swap) and
+  is otherwise answered with an explicit observed allow.
+- **The normative Trace mappings (ACS -> OCSF 1.9.0, ACS -> OTel).** The
+  published `trace/ocsf-mapping.json` and `trace/otel-mapping.json` tables are
+  carried verbatim: per-step class UIDs (`steps/toolCallRequest` is 1007
+  Process Activity), decision events as Detection Findings (2004) with the
+  security_control profile, the severity / action / disposition / is_alert
+  tables, allow as quiet Application Lifecycle (6002), the
+  `<session_id>:<request_id>` correlation uid, and the OTel span names
+  (`gen_ai.tool.call`, ...) with the `acs.decision` span event and its
+  parallel policy arrays. `Guardian.Trace` streams the OCSF step + decision
+  events as JSON lines for every decided step; a write failure never changes
+  a verdict.
 - **Fail-closed by default, and only.** A `Decider` error, a malformed payload,
   or a missing `Decider` is a `deny` on the enforcement gate. A method this
   guardian does not implement returns a JSON-RPC "method not found" rather than
@@ -71,8 +91,11 @@ Honesty about coverage, in the spirit of the ACS reference implementation's own
 gap list: `protocols/MCP` and the A2A hooks (no published ACS payload schema in
 v0.1.0 to build against - deliberately not guessed at), the two SLH-DSA
 signature algorithms (the Go standard library has no FIPS 205 implementation
-yet, and this module stays stdlib-only), and the Trace / Inspect / Provenance
-profiles are not implemented. The handshake advertises only what is real.
+yet, and this module stays stdlib-only), the lifecycle hooks the integration
+branch has published since this catalog was built (session, turn, compact,
+subagent, and the skill hooks - next in line), the Inspect serializations
+(CycloneDX / SPDX / SWID rendering of the canonical AgBOM), and the
+ACS-Provenance payload variants. The handshake advertises only what is real.
 
 Requires Go 1.27 (for `crypto/mldsa`). Still standard library only.
 
