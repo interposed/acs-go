@@ -159,9 +159,9 @@ func TestInventoryDeciderCanDenyASnapshot(t *testing.T) {
 func TestAgBOMChangedOneOfIsStrict(t *testing.T) {
 	g := New(verdictDecider{Verdict{Decision: DecisionAllow}})
 	cases := map[string]string{
-		"neither":    `{"reason": "discovery"}`,
-		"both":       `{"diff": {"removed": [{"id": "t1", "type": "tool"}]}, "full_snapshot": ` + validAgBOM + `}`,
-		"empty diff": `{"diff": {}}`,
+		"neither":              `{"reason": "discovery"}`,
+		"both":                 `{"diff": {"removed": [{"id": "t1", "type": "tool"}]}, "full_snapshot": ` + validAgBOM + `}`,
+		"empty diff":           `{"diff": {}}`,
 		"removal without type": `{"diff": {"removed": [{"id": "t1"}]}}`,
 		"bad reason":           `{"diff": {"removed": [{"id": "t1", "type": "tool"}]}, "reason": "entropy"}`,
 	}
