@@ -154,20 +154,21 @@ type A2ACall struct {
 	Context   *A2AContext
 }
 
-// CounterpartURL is the governed network target: the destination for a
-// client-side hook, or the sender for a server-side one. Empty when the
-// context names neither.
+// CounterpartURL is the CLAIMED network counterpart: the to-card's URL, and
+// only that. There is deliberately no fallback to the from-card: the sender
+// authors both cards, and substituting its own (likely allowlisted) card for
+// a missing counterpart would answer "may you talk to X" with a decision
+// about "you" (audit finding run-5 core/guardian:DecideA2A:counterpart-url-
+// sender-chosen-with-to-from-fallback). Empty means the context names no
+// counterpart, which a fail-closed decider holds rather than guesses. The
+// value is a claim either way - the cards are unauthenticated and nothing
+// binds the claimed URL to where the message is actually delivered - so a
+// decider gates the claim and says so, never pretending kernel-grade truth.
 func (c *A2ACall) CounterpartURL() string {
-	if c.Context == nil {
+	if c.Context == nil || c.Context.To == nil {
 		return ""
 	}
-	if c.Context.To != nil && c.Context.To.Agent.URL != "" {
-		return c.Context.To.Agent.URL
-	}
-	if c.Context.From != nil && c.Context.From.Agent.URL != "" {
-		return c.Context.From.Agent.URL
-	}
-	return ""
+	return c.Context.To.Agent.URL
 }
 
 // ParseA2ACall decodes an A2A hook from the envelope method and its raw
@@ -211,6 +212,17 @@ type ProtocolDecider interface {
 
 // handleMCP serves protocols/MCP/*.
 func (g *Guardian) handleMCP(w http.ResponseWriter, ctx context.Context, req *Request, rawParams json.RawMessage) {
+	if g.RequireProvenance {
+		// The documented protocol wrappings carry the raw MCP message and
+		// have no place for per-member provenance labels, so a deployment
+		// claiming the ACS-Provenance profile cannot admit them: the same
+		// unlabeled data a labeled hook would deny must not reach a verdict by
+		// changing envelopes (audit finding run-5 acs-go/guardian:handleMCP:
+		// require-provenance-not-applied-on-protocol-routes).
+		g.respond(w, req, denyResult(req.Params.RequestID,
+			"ACS-Provenance profile: protocol wrappings carry no provenance labels; fail-closed deny", []string{"acs_provenance_missing"}))
+		return
+	}
 	call, err := ParseMCPCall(req.Method, rawParams)
 	if err != nil {
 		g.respond(w, req, denyResult(req.Params.RequestID,
@@ -234,6 +246,17 @@ func (g *Guardian) handleMCP(w http.ResponseWriter, ctx context.Context, req *Re
 
 // handleA2A serves the A2A hooks.
 func (g *Guardian) handleA2A(w http.ResponseWriter, ctx context.Context, req *Request, rawParams json.RawMessage) {
+	if g.RequireProvenance {
+		// The documented protocol wrappings carry the raw A2A message and
+		// have no place for per-member provenance labels, so a deployment
+		// claiming the ACS-Provenance profile cannot admit them: the same
+		// unlabeled data a labeled hook would deny must not reach a verdict by
+		// changing envelopes (audit finding run-5 acs-go/guardian:handleMCP:
+		// require-provenance-not-applied-on-protocol-routes).
+		g.respond(w, req, denyResult(req.Params.RequestID,
+			"ACS-Provenance profile: protocol wrappings carry no provenance labels; fail-closed deny", []string{"acs_provenance_missing"}))
+		return
+	}
 	call, err := ParseA2ACall(req.Method, rawParams)
 	if err != nil {
 		g.respond(w, req, denyResult(req.Params.RequestID,

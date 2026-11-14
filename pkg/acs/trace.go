@@ -15,6 +15,7 @@ package acs
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"time"
 )
 
@@ -76,9 +77,16 @@ var (
 
 // CorrelationUID is the metadata.correlation_uid every step and decision event
 // carries: <session_id>:<request_id>, because SIEM content reads native
-// fields and not unmapped.
+// fields and not unmapped. Both components are percent-escaped (QueryEscape, which escapes ":") so the join is
+// injective over hostile inputs: the ids are free-form sender strings, and a
+// ":" smuggled into one would otherwise let CorrelationUID("sess:victim",
+// "r") collide with CorrelationUID("sess", "victim:r") and thread a sender's
+// records into another session's correlation chain (audit finding run-5
+// acs-go:trace:claimed-identity-only-and-ambiguous-correlation-uid). A
+// well-formed uuid pair is unchanged by the escaping, so the normative
+// format is preserved for conformant senders.
 func CorrelationUID(sessionID, requestID string) string {
-	return sessionID + ":" + requestID
+	return url.QueryEscape(sessionID) + ":" + url.QueryEscape(requestID)
 }
 
 // OCSFDecisionRecord renders one decision as its normative OCSF event, from
@@ -96,6 +104,14 @@ func OCSFDecisionRecord(env *Request, res *Result) map[string]any {
 		"request_id": requestID,
 		"session_id": sessionID,
 		"decision":   string(res.Decision),
+		// The agent and session ids this record carries (here and in the
+		// native evidences fields the mapping requires) are the envelope's
+		// SELF-DECLARED metadata, not a verified principal - the guardian's
+		// identity resolution lives behind the Decider seam and does not
+		// reach this layer. Say so in-band rather than let a SOC read the
+		// native fields as authoritative (run-5 finding, trace half of
+		// run-4's attribution fix).
+		"identity_claimed": true,
 	}
 	if res.Reasoning != "" {
 		acsFields["reasoning"] = res.Reasoning

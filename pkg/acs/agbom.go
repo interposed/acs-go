@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // AgBOM hook methods (Inspect pillar).
@@ -121,6 +122,16 @@ func VerifyAgBOMHash(raw json.RawMessage) error {
 	var doc map[string]any
 	if err := dec.Decode(&doc); err != nil {
 		return fmt.Errorf("acs: agbom: %w", err)
+	}
+	// The struct decode that consumers use matches keys case-insensitively,
+	// so a hash under "Agbom_hash" would populate AgBOM.AgBOMHash while this
+	// exact-key lookup missed it, silently skipping verification (audit
+	// finding run-5 acs-go:agbom:case-variant-agbom_hash-key-skips-hash-
+	// verification). Refuse case-variant spellings outright.
+	for key := range doc {
+		if key != "agbom_hash" && strings.EqualFold(key, "agbom_hash") {
+			return fmt.Errorf("acs: agbom member %q matches agbom_hash by case folding; canonical spelling required", key)
+		}
 	}
 	want, ok := doc["agbom_hash"].(string)
 	if !ok || want == "" {

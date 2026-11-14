@@ -181,3 +181,55 @@ func TestGuardianTraceStreamEmitsStepAndDecision(t *testing.T) {
 		t.Error("step and decision must share one correlation_uid")
 	}
 }
+
+// TestProtocolDecisionsNowReachTheTraceStream pins the run-5 fix: a protocol
+// deny emits exactly its decision record (no invented step class), so the
+// sender's choice of wrapping no longer decides whether denies reach the
+// SIEM; and a wire-layer signature rejection on the gate is traced too.
+func TestProtocolDecisionsNowReachTheTraceStream(t *testing.T) {
+	var buf strings.Builder
+	g := New(&protoDecider{v: Verdict{Decision: DecisionDeny, Reasoning: "no"}})
+	g.Trace = &buf
+	postBody(t, g, mcpToolsCall)
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("protocol deny trace lines = %d, want exactly 1 (decision only)", len(lines))
+	}
+	var dec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &dec); err != nil {
+		t.Fatal(err)
+	}
+	if dec["class_uid"].(float64) != 2004 || dec["is_alert"] != true {
+		t.Errorf("protocol deny = %v, want alerting Detection Finding", dec)
+	}
+
+	// Signature-rejected gate request: refused fail-closed AND traced.
+	buf.Reset()
+	refusals := 0
+	g2 := New(verdictDecider{Verdict{Decision: DecisionAllow}})
+	g2.Trace = &buf
+	g2.HMACKeys = testKeys
+	g2.RequireSignature = true
+	g2.OnRefused = func(env *Request, reason string) { refusals++ }
+	if res := postToolCall(t, g2); res.Decision != DecisionDeny {
+		t.Fatalf("unsigned gate request = %s, want deny", res.Decision)
+	}
+	if got := strings.Count(buf.String(), "\n"); got != 2 {
+		t.Errorf("signature-rejected deny trace lines = %d, want 2 (step + decision)", got)
+	}
+	if refusals != 1 {
+		t.Errorf("OnRefused calls = %d, want 1", refusals)
+	}
+}
+
+// TestCorrelationUIDIsInjective pins the run-5 fix: a ':' smuggled into one
+// id can no longer alias another session's correlation chain, while
+// well-formed uuid pairs keep the normative <session>:<request> shape.
+func TestCorrelationUIDIsInjective(t *testing.T) {
+	if CorrelationUID("sess:victim", "req-1") == CorrelationUID("sess", "victim:req-1") {
+		t.Fatal("correlation uids still collide across (session, request) pairs")
+	}
+	if got := CorrelationUID("5b7a6e2a-6a2e-4b7a-9f2e-6a6d2e6a9a22", "req-1"); got != "5b7a6e2a-6a2e-4b7a-9f2e-6a6d2e6a9a22:req-1" {
+		t.Errorf("well-formed ids must keep the normative shape, got %q", got)
+	}
+}

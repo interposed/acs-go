@@ -216,3 +216,23 @@ func TestGuardianInvalidSignatureRefusedEvenWhenOptional(t *testing.T) {
 		t.Fatalf("invalid signature must deny even when optional, got %+v / %+v", resp.Result, resp.Error)
 	}
 }
+
+// TestVerifyEnvelopeRefusesTrailingBytes pins the run-5 fix: a byte slice
+// holding a signed envelope plus ANY trailing content no longer verifies -
+// the signature's coverage and the function's "exactly as received" contract
+// now agree.
+func TestVerifyEnvelopeRefusesTrailingBytes(t *testing.T) {
+	signed := signedToolCall(t, "ls -la")
+	if err := VerifyEnvelopeHMAC(signed, testKeys); err != nil {
+		t.Fatalf("control: clean envelope must verify: %v", err)
+	}
+	for name, suffix := range map[string]string{
+		"second document": `{"jsonrpc":"2.0","id":99,"method":"steps/toolCallRequest","params":{}}`,
+		"garbage":         `trailing-garbage`,
+	} {
+		raw := append(append([]byte{}, signed...), []byte(suffix)...)
+		if err := VerifyEnvelopeHMAC(raw, testKeys); err == nil {
+			t.Errorf("%s: envelope with trailing bytes verified", name)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 )
 
 // maxEnvelopeBytes caps one request envelope. Tool arguments ride in it, so it
@@ -85,12 +86,22 @@ type Guardian struct {
 	// data-bearing member must carry its own valid provenance or the step is
 	// denied fail-closed. Off, the base schemas apply (ACS-Core).
 	RequireProvenance bool
+	// OnRefused, when non-nil, is called for every envelope the wire layer
+	// refuses BEFORE dispatch (a failed signature, an oversized body, a parse
+	// error): the class of traffic most interesting to an investigator would
+	// otherwise leave no record anywhere (audit finding run-5 acs-go:
+	// ServeHTTP:signature-rejected-gate-deny-bypasses-trace-and-audit). env
+	// may be partially decoded or nil for unparseable bodies; reason names
+	// the refusal. The callback must not block.
+	OnRefused func(env *Request, reason string)
 	// Trace, when non-nil, receives the ACS-Trace OCSF stream: for every
 	// decided step, one step event in its normative class (OCSFStepRecord)
 	// and one decision event (OCSFDecisionRecord), each as one JSON line.
 	// A write failure never fails the decision: losing telemetry must not
 	// change a verdict.
 	Trace io.Writer
+
+	traceMu sync.Mutex
 }
 
 // New builds a Guardian that claims ACS-Core and advertises aauth as its identity
@@ -143,11 +154,17 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(raw) > maxEnvelopeBytes {
+		if g.OnRefused != nil {
+			g.OnRefused(nil, "envelope exceeds size limit")
+		}
 		writeError(w, nullID, codeInvalidRequest, "envelope exceeds size limit")
 		return
 	}
 	var req Request
 	if err := json.Unmarshal(raw, &req); err != nil {
+		if g.OnRefused != nil {
+			g.OnRefused(nil, "parse error")
+		}
 		writeError(w, nullID, codeParseError, "parse error: "+err.Error())
 		return
 	}
@@ -166,8 +183,13 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(verr, ErrNoSignature) && !g.RequireSignature:
 			// unauthenticated envelope admitted; identity stays unverified
 		default:
+			if g.OnRefused != nil {
+				g.OnRefused(&req, "envelope signature rejected: "+verr.Error())
+			}
 			if req.Method == MethodToolCallRequest {
-				writeResult(w, req.ID, denyResult(req.Params.RequestID,
+				// Through respond(), so the fail-closed deny reaches the
+				// trace stream like every other decided gate request.
+				g.respond(w, &req, denyResult(req.Params.RequestID,
 					"envelope signature rejected (fail-closed): "+verr.Error(), []string{"signature_invalid"}))
 			} else {
 				writeError(w, req.ID, codeInvalidRequest, "envelope signature rejected: "+verr.Error())
@@ -368,19 +390,26 @@ func (g *Guardian) handleAgBOMChanged(w http.ResponseWriter, ctx context.Context
 }
 
 // respond emits the ACS-Trace events for a decided step and writes the result.
-// Only methods the normative step_to_class table maps are traced: emitting an
-// invented class for a protocol method would break the very conformance the
-// stream claims.
+// The STEP record is emitted only for methods the normative step_to_class
+// table maps (inventing a class for a protocol method would break the very
+// conformance the stream claims); the DECISION record is disposition-keyed,
+// not method-keyed, so it is emitted for every decided envelope - otherwise
+// the sender's choice of wrapping would decide whether its denies reach the
+// trace-fed SIEM (audit finding run-5 acs-go:respond:protocol-method-
+// decisions-absent-from-acs-trace-stream). The writes are serialized so
+// concurrent requests cannot interleave half-lines on a shared writer.
 func (g *Guardian) respond(w http.ResponseWriter, env *Request, res *Result) {
 	if g.Trace != nil {
+		g.traceMu.Lock()
 		if rec, ok := OCSFStepRecord(env); ok {
 			if b, err := json.Marshal(rec); err == nil {
 				_, _ = g.Trace.Write(append(b, '\n'))
 			}
-			if b, err := json.Marshal(OCSFDecisionRecord(env, res)); err == nil {
-				_, _ = g.Trace.Write(append(b, '\n'))
-			}
 		}
+		if b, err := json.Marshal(OCSFDecisionRecord(env, res)); err == nil {
+			_, _ = g.Trace.Write(append(b, '\n'))
+		}
+		g.traceMu.Unlock()
 	}
 	writeResult(w, env.ID, res)
 }

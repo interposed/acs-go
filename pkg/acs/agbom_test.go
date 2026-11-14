@@ -175,3 +175,17 @@ func TestAgBOMChangedOneOfIsStrict(t *testing.T) {
 		t.Fatalf("valid diff: got %s (%s), want allow", res.Decision, res.Reasoning)
 	}
 }
+
+// TestCaseVariantAgBOMHashKeyIsRefused pins the run-5 fix: a hash under a
+// case-variant key - which the struct decode would populate while the exact
+// -key verification lookup missed it - is refused rather than silently
+// unverified.
+func TestCaseVariantAgBOMHashKeyIsRefused(t *testing.T) {
+	g := New(verdictDecider{Verdict{Decision: DecisionAllow}})
+	payload := `{"agbom": {"agbom_version": "0.1.0", "agent": {"agent_id": "a"},
+		"components": [], "Agbom_hash": "` + strings.Repeat("0", 64) + `"}}`
+	res := postMethod(t, g, MethodAgBOMSnapshot, payload)
+	if res.Decision != DecisionDeny || !strings.Contains(res.Reasoning, "case folding") {
+		t.Fatalf("case-variant agbom_hash = %s (%s), want case-folding deny", res.Decision, res.Reasoning)
+	}
+}

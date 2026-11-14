@@ -60,3 +60,22 @@ func TestProvenanceProfileContentHooks(t *testing.T) {
 		t.Fatalf("labeled content = %s (%s), want allow", res.Decision, res.Reasoning)
 	}
 }
+
+// TestCaseVariantKeysAreRefusedByTheStrictGate pins the run-5 fix for the
+// decoder-identity bypass: a gated member spelled with different case - which
+// the consumer's struct decode would still read - is refused outright, in
+// both the duplicate and the variant-only spellings.
+func TestCaseVariantKeysAreRefusedByTheStrictGate(t *testing.T) {
+	strict := New(verdictDecider{Verdict{Decision: DecisionAllow}})
+	strict.RequireProvenance = true
+	cases := map[string][2]string{
+		"variant Arguments": {MethodToolCallRequest, `{"tool":{"name":"t"},"Arguments":{"cmd":{"value":"x"}},"arguments":{}}`},
+		"variant Content":   {MethodUserMessage, `{"Content":[{"type":"text","value":"hello"}],"content":[{"type":"text","value":"h","provenance":{"provenance_id":"p","origin":"user_input"}}]}`},
+		"variant Results":   {MethodKnowledgeRetrieval, `{"query":{"value":"q","provenance":{"provenance_id":"p","origin":"user_input"}},"results":[],"Results":[{"value":"leak"}]}`},
+	}
+	for name, mc := range cases {
+		if res := postMethod(t, strict, mc[0], mc[1]); res.Decision != DecisionDeny {
+			t.Errorf("%s: got %s, want deny", name, res.Decision)
+		}
+	}
+}

@@ -13,13 +13,37 @@ package acs
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
+
+// rejectCaseVariantKeys refuses any member of obj whose name matches one of
+// the gated member names case-insensitively but not exactly. The strict gates
+// in this file (and the agbom_hash check) look members up by exact map key,
+// while every consumer decodes the same payload into structs, where
+// encoding/json matches field names case-insensitively - so "Arguments" or
+// "Content" would pass the gate unseen and still reach the Decider as data
+// (audit finding run-5 acs-go:provenance_profile:case-variant-key-bypasses-
+// strict-provenance-gate). A case-variant spelling of a gated member is
+// therefore refused outright, never resolved.
+func rejectCaseVariantKeys(obj map[string]json.RawMessage, names ...string) error {
+	for key := range obj {
+		for _, want := range names {
+			if key != want && strings.EqualFold(key, want) {
+				return fmt.Errorf("member %q matches gated member %q by case folding; the strict profile refuses case-variant spellings", key, want)
+			}
+		}
+	}
+	return nil
+}
 
 // provenanceRequired names, per method, which payload members the strict
 // variant extends. Empty means the method has no strict variant.
 func validateProvenanceProfile(method string, payload json.RawMessage) error {
 	var p map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &p); err != nil {
+		return err
+	}
+	if err := rejectCaseVariantKeys(p, "arguments", "content", "results", "query", "outputs"); err != nil {
 		return err
 	}
 	switch method {

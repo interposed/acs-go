@@ -127,3 +127,37 @@ func TestA2AWithoutPayloadIsDenied(t *testing.T) {
 		t.Fatalf("payload-less A2A = %+v, want deny", out.Result)
 	}
 }
+
+// TestA2AFromOnlyContextIsNotACounterpart pins the run-5 fix: the from-card
+// never substitutes for a missing counterpart, so a From-only context yields
+// no URL and the decider's fail-closed hold, not an egress decision about the
+// sender's own card.
+func TestA2AFromOnlyContextIsNotACounterpart(t *testing.T) {
+	d := &protoDecider{v: Verdict{Decision: DecisionDeny}}
+	g := New(d)
+	body := `{"jsonrpc":"2.0","id":1,"method":"message/send",
+	 "params":{
+	   "payload":{"jsonrpc":"2.0","id":1,"method":"message/send","params":{}},
+	   "context":{"from":{"agent":{"url":"https://api.example.com/"},"role":"client"}}}}`
+	postBody(t, g, body)
+	if d.a2a == nil || d.a2a.CounterpartURL() != "" {
+		t.Fatalf("from-only context yielded counterpart %q, want empty (fail-closed hold)", d.a2a.CounterpartURL())
+	}
+}
+
+// TestProtocolsDeniedUnderProvenanceProfile pins the run-5 fix: a guardian
+// claiming ACS-Provenance refuses the protocol wrappings outright, because
+// they structurally cannot carry the labels the profile requires.
+func TestProtocolsDeniedUnderProvenanceProfile(t *testing.T) {
+	d := &protoDecider{v: Verdict{Decision: DecisionAllow}}
+	g := New(d)
+	g.RequireProvenance = true
+	out := postBody(t, g, mcpToolsCall)
+	if out.Result == nil || out.Result.Decision != DecisionDeny ||
+		!strings.Contains(out.Result.Reasoning, "provenance") {
+		t.Fatalf("MCP under the provenance profile = %+v, want provenance deny", out.Result)
+	}
+	if d.mcp != nil {
+		t.Fatal("the wrapping must never reach the decider under the profile")
+	}
+}

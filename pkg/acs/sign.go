@@ -157,6 +157,14 @@ func decodeStrict(raw []byte, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
+	// Refuse trailing content. Decode stops at the end of the first JSON
+	// value, so without this check a verifier would report a whole byte slice
+	// authentic while the signature covered only its leading value - a silent
+	// partial-coverage break of the "exactly as received" contract (audit
+	// finding run-5 acs-go:sign:verifyenvelope-ignores-trailing-bytes).
+	if dec.More() {
+		return fmt.Errorf("trailing data after the envelope; the signature would not cover it")
+	}
 	return nil
 }
 
