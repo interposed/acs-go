@@ -80,6 +80,11 @@ type Guardian struct {
 	// no keys configured this refuses everything, which is the correct
 	// fail-closed reading of that misconfiguration.
 	RequireSignature bool
+	// RequireProvenance enforces the ACS-Provenance strict payload variants
+	// (hooks/*.acs-provenance.json): on the seven content hooks, every
+	// data-bearing member must carry its own valid provenance or the step is
+	// denied fail-closed. Off, the base schemas apply (ACS-Core).
+	RequireProvenance bool
 	// Trace, when non-nil, receives the ACS-Trace OCSF stream: for every
 	// decided step, one step event in its normative class (OCSFStepRecord)
 	// and one decision event (OCSFDecisionRecord), each as one JSON line.
@@ -190,12 +195,21 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, req.ID, allowResult(req.Params.RequestID, "pong"))
 	case MethodHandshakeHello:
 		writeHello(w, req.ID, &ServerHello{
-			NegotiatedVersion: Version,
-			ACSVersion:        Version,
-			Profiles:          g.Profiles,
-			Identity:          g.IdentityScheme,
+			NegotiatedVersion:   Version,
+			ACSVersion:          Version,
+			Profiles:            g.Profiles,
+			Identity:            g.IdentityScheme,
+			AgBOMSerializations: AgBOMSerializations, // this package renders all three
 		})
 	default:
+		if IsMCPMethod(req.Method) {
+			g.handleMCP(w, ctx, &req, paramsRaw(raw))
+			return
+		}
+		if IsA2AMethod(req.Method) {
+			g.handleA2A(w, ctx, &req, paramsRaw(raw))
+			return
+		}
 		// Honest about coverage: a hook we do not evaluate is not silently
 		// allowed. The host shim is fail-closed, so it denies on this.
 		writeError(w, req.ID, codeMethodNotFound, "method not implemented by this guardian: "+req.Method)
@@ -210,6 +224,13 @@ func (g *Guardian) handleToolCall(w http.ResponseWriter, ctx context.Context, re
 		g.respond(w, req, denyResult(req.Params.RequestID,
 			"malformed toolCallRequest payload; fail-closed deny", []string{"acs_payload_invalid"}))
 		return
+	}
+	if g.RequireProvenance {
+		if err := validateProvenanceProfile(req.Method, req.Params.Payload); err != nil {
+			g.respond(w, req, denyResult(req.Params.RequestID,
+				"ACS-Provenance profile: unlabeled data; fail-closed deny: "+err.Error(), []string{"acs_provenance_missing"}))
+			return
+		}
 	}
 	if g.Decider == nil {
 		g.respond(w, req, denyResult(req.Params.RequestID,
@@ -272,6 +293,13 @@ func (g *Guardian) handleHook(w http.ResponseWriter, ctx context.Context, req *R
 		g.respond(w, req, denyResult(req.Params.RequestID,
 			"malformed "+req.Method+" payload; fail-closed deny", []string{"acs_payload_invalid"}))
 		return
+	}
+	if g.RequireProvenance {
+		if err := validateProvenanceProfile(req.Method, req.Params.Payload); err != nil {
+			g.respond(w, req, denyResult(req.Params.RequestID,
+				"ACS-Provenance profile: unlabeled data; fail-closed deny: "+err.Error(), []string{"acs_provenance_missing"}))
+			return
+		}
 	}
 	hd, ok := g.Decider.(HookDecider)
 	if !ok {
@@ -340,18 +368,31 @@ func (g *Guardian) handleAgBOMChanged(w http.ResponseWriter, ctx context.Context
 }
 
 // respond emits the ACS-Trace events for a decided step and writes the result.
+// Only methods the normative step_to_class table maps are traced: emitting an
+// invented class for a protocol method would break the very conformance the
+// stream claims.
 func (g *Guardian) respond(w http.ResponseWriter, env *Request, res *Result) {
 	if g.Trace != nil {
 		if rec, ok := OCSFStepRecord(env); ok {
 			if b, err := json.Marshal(rec); err == nil {
 				_, _ = g.Trace.Write(append(b, '\n'))
 			}
-		}
-		if b, err := json.Marshal(OCSFDecisionRecord(env, res)); err == nil {
-			_, _ = g.Trace.Write(append(b, '\n'))
+			if b, err := json.Marshal(OCSFDecisionRecord(env, res)); err == nil {
+				_, _ = g.Trace.Write(append(b, '\n'))
+			}
 		}
 	}
 	writeResult(w, env.ID, res)
+}
+
+// paramsRaw re-extracts the request's params bytes from the received
+// envelope: the protocol wrappings carry fields the typed Params drops.
+func paramsRaw(raw []byte) json.RawMessage {
+	var shell struct {
+		Params json.RawMessage `json:"params"`
+	}
+	_ = json.Unmarshal(raw, &shell)
+	return shell.Params
 }
 
 func allowResult(reqID, reason string) *Result {
