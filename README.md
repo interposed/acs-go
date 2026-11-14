@@ -25,8 +25,15 @@ the `steps/*` hook payloads). Standard library only.
   `Decider`. The observational hooks - `steps/toolCallResult`,
   `steps/agentTrigger`, `steps/userMessage`, `steps/agentResponse`,
   `steps/memoryContextRetrieval`, `steps/knowledgeRetrieval`,
-  `steps/memoryStore` - are schema-validated (malformed is a fail-closed deny)
-  and routed to your backend when it implements the optional `HookDecider`;
+  `steps/memoryStore` - and the lifecycle slice - `steps/sessionStart`,
+  `steps/sessionEnd`, `steps/turnStart`, `steps/turnEnd`, `steps/preCompact`,
+  `steps/postCompact`, `steps/subagentStart`, `steps/subagentStop`,
+  `steps/skillRegister`, `steps/skillLoad`, `steps/skillUnload` - are
+  schema-validated (malformed is a fail-closed deny, enums and required
+  objects included: a post-compaction summary must carry its deterministic
+  provenance, a skill load its digest and cascade path) and routed to your
+  backend when it implements the optional `HookDecider`, so a backend can
+  deny a subagent spawn or a skill load outside its containment set;
   otherwise they are answered with an explicit observed-not-gated allow, never
   a method-not-found. `handshake/hello` answers capability negotiation;
   `system/ping` answers liveness.
@@ -91,9 +98,7 @@ Honesty about coverage, in the spirit of the ACS reference implementation's own
 gap list: `protocols/MCP` and the A2A hooks (no published ACS payload schema in
 v0.1.0 to build against - deliberately not guessed at), the two SLH-DSA
 signature algorithms (the Go standard library has no FIPS 205 implementation
-yet, and this module stays stdlib-only), the lifecycle hooks the integration
-branch has published since this catalog was built (session, turn, compact,
-subagent, and the skill hooks - next in line), the Inspect serializations
+yet, and this module stays stdlib-only), the Inspect serializations
 (CycloneDX / SPDX / SWID rendering of the canonical AgBOM), and the
 ACS-Provenance payload variants. The handshake advertises only what is real.
 

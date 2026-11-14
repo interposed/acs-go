@@ -208,6 +208,9 @@ func (r *Request) Hook() (any, error) {
 		}
 		return p, nil
 	default:
+		if isLifecycleMethod(r.Method) {
+			return r.lifecycleHook()
+		}
 		return nil, fmt.Errorf("acs: no payload decoder for method %q", r.Method)
 	}
 }

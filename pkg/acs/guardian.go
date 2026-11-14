@@ -177,7 +177,10 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case MethodToolCallRequest:
 		g.handleToolCall(w, ctx, &req)
 	case MethodToolCallResult, MethodAgentTrigger, MethodUserMessage, MethodAgentResponse,
-		MethodMemoryContextRetrieval, MethodKnowledgeRetrieval, MethodMemoryStore:
+		MethodMemoryContextRetrieval, MethodKnowledgeRetrieval, MethodMemoryStore,
+		MethodSessionStart, MethodSessionEnd, MethodTurnStart, MethodTurnEnd,
+		MethodPreCompact, MethodPostCompact, MethodSubagentStart, MethodSubagentStop,
+		MethodSkillRegister, MethodSkillLoad, MethodSkillUnload:
 		g.handleHook(w, ctx, &req)
 	case MethodAgBOMSnapshot:
 		g.handleAgBOMSnapshot(w, ctx, &req)
