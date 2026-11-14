@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"unicode/utf16"
@@ -162,7 +163,13 @@ func decodeStrict(raw []byte, v any) error {
 	// authentic while the signature covered only its leading value - a silent
 	// partial-coverage break of the "exactly as received" contract (audit
 	// finding run-5 acs-go:sign:verifyenvelope-ignores-trailing-bytes).
-	if dec.More() {
+	// More() is NOT the right probe: it answers false when the next byte is a
+	// closing } or ] token, so closer-prefixed trailers slipped through
+	// (run-6 finding acs-go:sign:decodestrict-more-accepts-trailing-closer-
+	// bytes). A second Decode must answer io.EOF - anything else, a value or
+	// a syntax error alike, is trailing content and is refused.
+	var trailer any
+	if err := dec.Decode(&trailer); !errors.Is(err, io.EOF) {
 		return fmt.Errorf("trailing data after the envelope; the signature would not cover it")
 	}
 	return nil

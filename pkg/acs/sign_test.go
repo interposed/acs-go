@@ -236,3 +236,25 @@ func TestVerifyEnvelopeRefusesTrailingBytes(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyEnvelopeRefusesCloserPrefixedTrailers pins the run-6 re-fix: the
+// trailer classes json.Decoder.More() answered false for - a closing brace or
+// bracket run, and a closer-introduced second document - are refused like
+// every other trailer, via the terminal-EOF probe.
+func TestVerifyEnvelopeRefusesCloserPrefixedTrailers(t *testing.T) {
+	signed := signedToolCall(t, "ls -la")
+	for name, suffix := range map[string]string{
+		"brace run":              `}}}}`,
+		"bracket then document":  `]{"jsonrpc":"2.0","id":99,"method":"steps/toolCallRequest","params":{}}`,
+		"brace newline document": "}\n" + `{"jsonrpc":"2.0","id":99,"method":"x","params":{}}`,
+		"single closer":          `]`,
+	} {
+		raw := append(append([]byte{}, signed...), []byte(suffix)...)
+		if err := VerifyEnvelopeHMAC(raw, testKeys); err == nil {
+			t.Errorf("%s: closer-prefixed trailer verified", name)
+		}
+	}
+	if err := VerifyEnvelopeHMAC(signed, testKeys); err != nil {
+		t.Fatalf("control: clean envelope must verify: %v", err)
+	}
+}

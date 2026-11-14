@@ -169,6 +169,12 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.JSONRPC != "2.0" {
+		if g.OnRefused != nil {
+			// Every pre-dispatch wire refusal is recorded; the version check
+			// was the one gap in that contract (run-6 finding acs-go:
+			// ServeHTTP:jsonrpc-version-refusal-skips-onrefused).
+			g.OnRefused(&req, "jsonrpc version refused")
+		}
 		writeError(w, req.ID, codeInvalidRequest, "jsonrpc must be \"2.0\"")
 		return
 	}
@@ -233,7 +239,12 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Honest about coverage: a hook we do not evaluate is not silently
-		// allowed. The host shim is fail-closed, so it denies on this.
+		// allowed. The host shim is fail-closed, so it denies on this. The
+		// refusal is recorded like every other pre-dispatch refusal, so
+		// method-probing is visible to the audit plane.
+		if g.OnRefused != nil {
+			g.OnRefused(&req, "method not implemented: "+req.Method)
+		}
 		writeError(w, req.ID, codeMethodNotFound, "method not implemented by this guardian: "+req.Method)
 	}
 }

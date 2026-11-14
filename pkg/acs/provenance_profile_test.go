@@ -79,3 +79,33 @@ func TestCaseVariantKeysAreRefusedByTheStrictGate(t *testing.T) {
 		}
 	}
 }
+
+// TestStrictSupersetRefusesUnlabelableMembers pins the run-6 fix: the
+// documented superset beyond the published variants - free-form members that
+// cannot carry labels are refused, and the memory-context query must be
+// labeled like the knowledge query.
+func TestStrictSupersetRefusesUnlabelableMembers(t *testing.T) {
+	strict := New(verdictDecider{Verdict{Decision: DecisionAllow}})
+	strict.RequireProvenance = true
+	refused := map[string][2]string{
+		"raw_command":          {MethodToolCallRequest, `{"tool":{"name":"t"},"raw_command":"do things","arguments":{}}`},
+		"intent":               {MethodToolCallRequest, `{"tool":{"name":"t"},"intent":{"goal":"g"},"arguments":{}}`},
+		"memoryStore metadata": {MethodMemoryStore, `{"content":{"value":"x","provenance":{"provenance_id":"p","origin":"agent_generated"}},"metadata":{"k":"v"}}`},
+		"response reasoning":   {MethodAgentResponse, `{"reasoning":"because","content":[{"type":"text","value":"h","provenance":{"provenance_id":"p","origin":"agent_generated"}}]}`},
+		"unlabeled mem query":  {MethodMemoryContextRetrieval, `{"query":{"value":"find secrets"},"results":[]}`},
+	}
+	for name, mc := range refused {
+		if res := postMethod(t, strict, mc[0], mc[1]); res.Decision != DecisionDeny {
+			t.Errorf("%s: got %s, want deny", name, res.Decision)
+		}
+	}
+	// Labeled mem-context query passes; base (non-profile) deployments are untouched.
+	ok := `{"query":{"value":"q","provenance":{"provenance_id":"p","origin":"user_input"}},"results":[]}`
+	if res := postMethod(t, strict, MethodMemoryContextRetrieval, ok); res.Decision != DecisionAllow {
+		t.Fatalf("labeled query = %s (%s), want allow", res.Decision, res.Reasoning)
+	}
+	base := New(verdictDecider{Verdict{Decision: DecisionAllow}})
+	if res := postMethod(t, base, MethodToolCallRequest, `{"tool":{"name":"t"},"raw_command":"ls","arguments":{}}`); res.Decision != DecisionAllow {
+		t.Fatalf("ACS-Core must keep accepting raw_command: %s", res.Decision)
+	}
+}

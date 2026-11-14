@@ -1,14 +1,24 @@
 package acs
 
-// The ACS-Provenance profile's strict payload variants
-// (hooks/*.acs-provenance.json): for a deployment running a deterministic
-// provenance producer, every data-bearing member of the seven content hooks
-// MUST carry its own provenance. ACS-Core deployments validate the base
-// schemas instead, so this check runs only when the guardian claims the
-// profile (RequireProvenance), and then fails closed: a payload whose data
-// arrives unlabeled is denied, because deciding on data whose origin the
-// deployment promised to label - and did not - is exactly the laundering the
-// profile exists to prevent.
+// The ACS-Provenance strict gate. Two layers, said plainly (run-6 finding
+// acs-go:provenance_profile:ungated-data-bearing-members-launder-unlabeled-
+// data - the earlier header overclaimed):
+//
+// 1. The PUBLISHED strict variants (hooks/*.acs-provenance.json) constrain
+//    exactly one member per hook - arguments, outputs, content, results,
+//    query+results, content - and this gate enforces them verbatim.
+// 2. A DOCUMENTED STRICT SUPERSET: the profile's stated purpose is that
+//    unlabeled data never reaches the decider, yet several published
+//    payloads carry data-bearing members the variants do not constrain. A
+//    deployment claiming the profile here therefore also refuses the
+//    unlabelable free-form members (toolCallRequest raw_command and intent,
+//    memoryStore metadata, agentResponse reasoning) and requires the
+//    labelable ones to be labeled (memoryContextRetrieval query, like the
+//    knowledge query). This exceeds the published schemas on purpose; a
+//    conformant-but-unlabeled sender is refused with a reason that says so.
+//
+// ACS-Core deployments validate the base schemas instead; this runs only
+// under RequireProvenance, and then fails closed.
 
 import (
 	"encoding/json"
@@ -43,11 +53,20 @@ func validateProvenanceProfile(method string, payload json.RawMessage) error {
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return err
 	}
-	if err := rejectCaseVariantKeys(p, "arguments", "content", "results", "query", "outputs"); err != nil {
+	if err := rejectCaseVariantKeys(p, "arguments", "content", "results", "query", "outputs", "raw_command", "intent", "reasoning", "metadata"); err != nil {
 		return err
 	}
 	switch method {
 	case MethodToolCallRequest:
+		// Strict superset: raw_command and intent are free-form members with
+		// no labelable shape; present, they are unlabeled data headed for
+		// the decision core (raw_command is the exec bridge's primary input).
+		if len(p["raw_command"]) > 0 {
+			return fmt.Errorf("raw_command carries unlabelable free text; the strict profile refuses it (use labeled arguments)")
+		}
+		if len(p["intent"]) > 0 {
+			return fmt.Errorf("intent carries unlabelable free text; the strict profile refuses it")
+		}
 		// Every argument value is an object carrying value + provenance.
 		var args map[string]json.RawMessage
 		if len(p["arguments"]) > 0 {
@@ -66,6 +85,10 @@ func validateProvenanceProfile(method string, payload json.RawMessage) error {
 	case MethodUserMessage:
 		return eachRequiresProvenance(p["content"], "content", true)
 	case MethodAgentResponse:
+		// Strict superset: reasoning is free text outside the content items.
+		if len(p["reasoning"]) > 0 {
+			return fmt.Errorf("reasoning carries unlabelable free text; the strict profile refuses it")
+		}
 		return eachRequiresProvenance(p["content"], "content", true)
 	case MethodKnowledgeRetrieval:
 		if err := requireValueProvenance(p["query"], false); err != nil {
@@ -73,8 +96,20 @@ func validateProvenanceProfile(method string, payload json.RawMessage) error {
 		}
 		return eachRequiresProvenance(p["results"], "results", false)
 	case MethodMemoryContextRetrieval:
+		// Strict superset: the published variant constrains only results, but
+		// the query is labelable data; require the label like the knowledge
+		// query's.
+		if len(p["query"]) > 0 {
+			if err := requireValueProvenance(p["query"], false); err != nil {
+				return fmt.Errorf("query: %w", err)
+			}
+		}
 		return eachRequiresProvenance(p["results"], "results", false)
 	case MethodMemoryStore:
+		// Strict superset: metadata is an unbounded free-form object.
+		if len(p["metadata"]) > 0 {
+			return fmt.Errorf("metadata carries unlabelable free-form data; the strict profile refuses it")
+		}
 		if err := requireValueProvenance(p["content"], false); err != nil {
 			return fmt.Errorf("content: %w", err)
 		}
