@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 )
@@ -79,6 +80,12 @@ type Guardian struct {
 	// no keys configured this refuses everything, which is the correct
 	// fail-closed reading of that misconfiguration.
 	RequireSignature bool
+	// Trace, when non-nil, receives the ACS-Trace OCSF stream: for every
+	// decided step, one step event in its normative class (OCSFStepRecord)
+	// and one decision event (OCSFDecisionRecord), each as one JSON line.
+	// A write failure never fails the decision: losing telemetry must not
+	// change a verdict.
+	Trace io.Writer
 }
 
 // New builds a Guardian that claims ACS-Core and advertises aauth as its identity
@@ -172,6 +179,10 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case MethodToolCallResult, MethodAgentTrigger, MethodUserMessage, MethodAgentResponse,
 		MethodMemoryContextRetrieval, MethodKnowledgeRetrieval, MethodMemoryStore:
 		g.handleHook(w, ctx, &req)
+	case MethodAgBOMSnapshot:
+		g.handleAgBOMSnapshot(w, ctx, &req)
+	case MethodAgBOMChanged:
+		g.handleAgBOMChanged(w, ctx, &req)
 	case MethodSystemPing:
 		writeResult(w, req.ID, allowResult(req.Params.RequestID, "pong"))
 	case MethodHandshakeHello:
@@ -193,22 +204,22 @@ func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *Guardian) handleToolCall(w http.ResponseWriter, ctx context.Context, req *Request) {
 	tc, err := req.ToolCall()
 	if err != nil {
-		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+		g.respond(w, req, denyResult(req.Params.RequestID,
 			"malformed toolCallRequest payload; fail-closed deny", []string{"acs_payload_invalid"}))
 		return
 	}
 	if g.Decider == nil {
-		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+		g.respond(w, req, denyResult(req.Params.RequestID,
 			"guardian has no decider configured; fail-closed deny", []string{"guardian_misconfigured"}))
 		return
 	}
 	v, err := g.Decider.DecideToolCall(ctx, req, tc)
 	if err != nil {
-		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+		g.respond(w, req, denyResult(req.Params.RequestID,
 			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
 		return
 	}
-	writeResult(w, req.ID, verdictResult(req.Params.RequestID, v))
+	g.respond(w, req, verdictResult(req.Params.RequestID, v))
 }
 
 // verdictResult renders a Decider's verdict as a schema-valid AcsResult. The
@@ -255,22 +266,89 @@ func verdictResult(reqID string, v Verdict) *Result {
 // is an explicit observed-not-gated allow: honest coverage either way.
 func (g *Guardian) handleHook(w http.ResponseWriter, ctx context.Context, req *Request) {
 	if _, err := req.Hook(); err != nil {
-		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+		g.respond(w, req, denyResult(req.Params.RequestID,
 			"malformed "+req.Method+" payload; fail-closed deny", []string{"acs_payload_invalid"}))
 		return
 	}
 	hd, ok := g.Decider.(HookDecider)
 	if !ok {
-		writeResult(w, req.ID, allowResult(req.Params.RequestID, req.Method+" observed; this guardian does not gate it"))
+		g.respond(w, req, allowResult(req.Params.RequestID, req.Method+" observed; this guardian does not gate it"))
 		return
 	}
 	v, err := hd.DecideHook(ctx, req)
 	if err != nil {
-		writeResult(w, req.ID, denyResult(req.Params.RequestID,
+		g.respond(w, req, denyResult(req.Params.RequestID,
 			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
 		return
 	}
-	writeResult(w, req.ID, verdictResult(req.Params.RequestID, v))
+	g.respond(w, req, verdictResult(req.Params.RequestID, v))
+}
+
+// handleAgBOMSnapshot serves agbom/snapshot: full schema validation (document,
+// every component, the agbom_hash when present) is fail-closed; the verdict
+// then comes from the backend's InventoryDecider when it has one - a Guardian
+// MAY deny a session whose component graph is banned - and is otherwise an
+// explicit observed-not-gated allow.
+func (g *Guardian) handleAgBOMSnapshot(w http.ResponseWriter, ctx context.Context, req *Request) {
+	s, err := req.AgBOMSnapshot()
+	if err != nil {
+		g.respond(w, req, denyResult(req.Params.RequestID,
+			"malformed agbom/snapshot payload; fail-closed deny: "+err.Error(), []string{"acs_payload_invalid"}))
+		return
+	}
+	id, ok := g.Decider.(InventoryDecider)
+	if !ok {
+		g.respond(w, req, allowResult(req.Params.RequestID,
+			fmt.Sprintf("agbom/snapshot recorded (%d components); this guardian does not gate the component graph", len(s.AgBOM.Components))))
+		return
+	}
+	v, err := id.DecideAgBOMSnapshot(ctx, req, s)
+	if err != nil {
+		g.respond(w, req, denyResult(req.Params.RequestID,
+			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
+		return
+	}
+	g.respond(w, req, verdictResult(req.Params.RequestID, v))
+}
+
+// handleAgBOMChanged serves agbom/changed, the mid-session mutation: same
+// fail-closed validation, same optional InventoryDecider (a Guardian MAY deny
+// a hot-swap), same explicit observed allow without one.
+func (g *Guardian) handleAgBOMChanged(w http.ResponseWriter, ctx context.Context, req *Request) {
+	ch, err := req.AgBOMChanged()
+	if err != nil {
+		g.respond(w, req, denyResult(req.Params.RequestID,
+			"malformed agbom/changed payload; fail-closed deny: "+err.Error(), []string{"acs_payload_invalid"}))
+		return
+	}
+	id, ok := g.Decider.(InventoryDecider)
+	if !ok {
+		g.respond(w, req, allowResult(req.Params.RequestID,
+			"agbom/changed recorded; this guardian does not gate the component graph"))
+		return
+	}
+	v, err := id.DecideAgBOMChanged(ctx, req, ch)
+	if err != nil {
+		g.respond(w, req, denyResult(req.Params.RequestID,
+			"guardian could not reach a verdict; fail-closed deny", []string{"guardian_decide_error"}))
+		return
+	}
+	g.respond(w, req, verdictResult(req.Params.RequestID, v))
+}
+
+// respond emits the ACS-Trace events for a decided step and writes the result.
+func (g *Guardian) respond(w http.ResponseWriter, env *Request, res *Result) {
+	if g.Trace != nil {
+		if rec, ok := OCSFStepRecord(env); ok {
+			if b, err := json.Marshal(rec); err == nil {
+				_, _ = g.Trace.Write(append(b, '\n'))
+			}
+		}
+		if b, err := json.Marshal(OCSFDecisionRecord(env, res)); err == nil {
+			_, _ = g.Trace.Write(append(b, '\n'))
+		}
+	}
+	writeResult(w, env.ID, res)
 }
 
 func allowResult(reqID, reason string) *Result {
