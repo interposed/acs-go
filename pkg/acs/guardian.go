@@ -145,11 +145,21 @@ var nullID = json.RawMessage("null")
 // uses /acs). Only POST is accepted.
 func (g *Guardian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		if g.OnRefused != nil {
+			g.OnRefused(nil, "non-POST request refused")
+		}
 		writeError(w, nullID, codeInvalidRequest, "ACS guardian accepts POST only")
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxEnvelopeBytes+1))
 	if err != nil {
+		// Recorded like every other pre-dispatch refusal: these arms carry no
+		// envelope content, but a record-free arm is still a record-free
+		// liveness/fingerprinting channel (run-7 finding acs-go:ServeHTTP:
+		// body-read-error-refusal-skips-onrefused).
+		if g.OnRefused != nil {
+			g.OnRefused(nil, "body read error")
+		}
 		writeError(w, nullID, codeParseError, "read error: "+err.Error())
 		return
 	}
