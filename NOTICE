@@ -1,0 +1,53 @@
+acs-go
+Copyright 2026 the interposed authors
+
+This product is an independent Go implementation of the OWASP Agent Control
+Standard (ACS). It is not affiliated with, sponsored by, or endorsed by the
+OWASP Foundation or the OWASP GenAI Security Project.
+
+This product includes material derived from the Agent Control Standard:
+
+  OWASP GenAI Security Project Agent Control Standard (ACS)
+  Copyright 2025-2026 The OWASP GenAI Security Project and the ACS contributors
+  https://github.com/GenAI-Security-Project/agent-control-standard
+
+What is derived, and from where:
+
+  - The wire types, hook names, enumerations and validation rules in pkg/acs
+    follow the machine-readable schemas published under specification/v0.1.0/.
+  - The Trace mapping tables in pkg/acs/trace.go carry the published
+    trace/ocsf-mapping.json and trace/otel-mapping.json tables.
+  - The AgBOM format mapping tables in pkg/acs/inspect.go follow the published
+    format mapping.
+
+No prose documentation of the standard is reproduced here. The README and the
+source comments are this project's own text.
+
+Licence of the derived material. The standard's code and machine-readable
+schemas are licensed under the Apache License, Version 2.0, the same licence as
+this project (see LICENSE). Releases of the standard up to and including v0.1.0,
+which this implementation was built against, were published under the MIT
+License, and that grant is not revoked. Its notice is reproduced here as the MIT
+License requires:
+
+  MIT License
+
+  Copyright (c) 2025-2026 Agent Control Standard
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
