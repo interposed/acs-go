@@ -8,6 +8,36 @@ each hook to a pluggable `Decider`, and returns an ACS disposition
 Grounded in the published v0.1.0 schemas (request and response envelopes and
 the `steps/*` hook payloads). Standard library only.
 
+An independent implementation: not affiliated with or endorsed by OWASP. The
+standard itself lives at
+[GenAI-Security-Project/agent-control-standard](https://github.com/GenAI-Security-Project/agent-control-standard).
+
+## Install
+
+Requires Go 1.27 (for `crypto/mldsa`). No dependencies outside the standard
+library.
+
+```sh
+go get github.com/interposed/acs-go
+```
+
+## Quick start
+
+Run the reference guardian, which allows two capabilities and denies everything
+else:
+
+```sh
+go run github.com/interposed/acs-go/cmd/acs-guardian@latest \
+  --addr 127.0.0.1:8787 --allow fs.read,net.fetch
+```
+
+It prints one JSON line per decision. Add `--require-signature` with
+`--hmac-key-id` and `--hmac-secret-file` (or `--sig-pubkey-id` and
+`--sig-pubkey-file`) to refuse unsigned envelopes; `acs-sign` signs an envelope
+from stdin for a client that needs one.
+
+To put your own policy behind the wire, implement `Decider` (see [Use](#use)).
+
 ## Layout
 
 - `pkg/acs` - the library: envelope types, the Guardian (`http.Handler`), JCS +
@@ -146,3 +176,9 @@ beneath the cooperative hooks. That wiring lives in the stack, not here.
 
 Early. Built against ACS v0.1.0 while the specification is actively evolving;
 expect the wire types to track the published schemas.
+
+## Licence
+
+Apache License 2.0, see [LICENSE](LICENSE). The wire types and the mapping
+tables are derived from the Agent Control Standard's published schemas;
+attribution and the upstream notices are in [NOTICE](NOTICE).
